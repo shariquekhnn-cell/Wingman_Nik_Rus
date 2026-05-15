@@ -189,7 +189,10 @@ def _get_body(msg) -> str:
         for part in msg.walk():
             ctype = part.get_content_type()
             cdispo = str(part.get("Content-Disposition") or "")
-            if ctype == "text/plain" and "attachment" not in cdispo:
+            # Skip attachments entirely (any disposition with "attachment", or non-text/*)
+            if "attachment" in cdispo.lower():
+                continue
+            if ctype == "text/plain":
                 try:
                     payload = part.get_payload(decode=True)
                     charset = part.get_content_charset() or "utf-8"
@@ -199,11 +202,16 @@ def _get_body(msg) -> str:
                     continue
         if not body:
             for part in msg.walk():
+                cdispo = str(part.get("Content-Disposition") or "")
+                if "attachment" in cdispo.lower():
+                    continue
                 if part.get_content_type() == "text/html":
                     try:
                         payload = part.get_payload(decode=True)
                         charset = part.get_content_charset() or "utf-8"
                         html = payload.decode(charset, errors="replace")
+                        # strip tags + collapse whitespace
+                        html = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.IGNORECASE | re.DOTALL)
                         body = re.sub(r"<[^>]+>", " ", html)
                         body = re.sub(r"\s+", " ", body).strip()
                         break
@@ -216,7 +224,15 @@ def _get_body(msg) -> str:
             body = payload.decode(charset, errors="replace") if payload else ""
         except Exception:
             body = msg.get_payload() or ""
-    return body[:50000]
+    # Strip lines that look like base64/binary noise (long unbroken strings of non-space chars)
+    if body:
+        cleaned_lines = []
+        for line in body.split("\n"):
+            if len(line) > 200 and " " not in line.strip():
+                continue  # skip base64/quoted-printable blob lines
+            cleaned_lines.append(line)
+        body = "\n".join(cleaned_lines)
+    return body[:8000]
 
 def _connect_imap(email_addr: str, password: str) -> imaplib.IMAP4_SSL:
     ctx = ssl.create_default_context()
@@ -642,7 +658,6 @@ async def mailbox_sync(user=Depends(get_current_user)):
             "from_name": e["from_name"], "from_addr": e["from_addr"],
             "to_name": e["to_name"], "to_addr": e["to_addr"],
             "subject": e.get("subject", ""),
-            "body": e.get("body", ""),
             "snippet": e.get("snippet", ""),
             "sent_at": e["sent_at"],
             "language": e.get("language", "en"),
@@ -747,6 +762,18 @@ async def get_thread(thread_id: str, user=Depends(get_current_user)):
     t = await db.threads.find_one({"id": thread_id, "user_id": user["id"]}, {"_id": 0})
     if not t:
         raise HTTPException(status_code=404, detail="Thread not found")
+    # Merge bodies from emails collection (bodies are NOT stored in threads to keep doc size small)
+    email_ids = [m.get("email_id") for m in t.get("messages", []) if m.get("email_id")]
+    bodies = {}
+    if email_ids:
+        cursor = db.emails.find(
+            {"user_id": user["id"], "id": {"$in": email_ids}},
+            {"_id": 0, "id": 1, "body": 1},
+        )
+        async for row in cursor:
+            bodies[row["id"]] = row.get("body", "")
+    for m in t.get("messages", []):
+        m["body"] = bodies.get(m.get("email_id"), "")
     return t
 
 
@@ -863,6 +890,27 @@ async def _build_draft_context(user_id: str, thread: dict) -> dict:
     return {"person_threads": person_threads, "domain_threads": domain_threads, "domain": domain}
 
 
+async def _enrich_thread_with_bodies(user_id: str, thread: dict) -> dict:
+    """Load full bodies from emails collection and attach them to thread.messages."""
+    msgs = thread.get("messages") or []
+    if not msgs:
+        return thread
+    ids = [m.get("email_id") for m in msgs if m.get("email_id")]
+    if not ids:
+        return thread
+    bodies = {}
+    cursor = db.emails.find(
+        {"user_id": user_id, "id": {"$in": ids}},
+        {"_id": 0, "id": 1, "body": 1},
+    )
+    async for row in cursor:
+        bodies[row["id"]] = row.get("body", "")
+    for m in msgs:
+        if "body" not in m:
+            m["body"] = bodies.get(m.get("email_id"), "")
+    return thread
+
+
 def _dump_thread_full(t: dict, user_yandex: str, max_msgs: int = 30, body_cap: int = 1800) -> str:
     """Dump a thread as a chronological transcript with full bodies."""
     msgs = sorted(t.get("messages", []), key=lambda m: m.get("sent_at", ""))[:max_msgs]
@@ -893,13 +941,21 @@ async def _generate_draft_text(user, thread: dict, instructions: Optional[str], 
         raise HTTPException(status_code=400, detail="Thread is empty")
     lang = target.get("language") or thread.get("language") or "en"
 
+    # Current thread + cross-context: load bodies for all involved threads
+    thread = await _enrich_thread_with_bodies(user["id"], thread)
+    ctx = await _build_draft_context(user["id"], thread)
+    enriched_person = []
+    for t in ctx["person_threads"]:
+        enriched_person.append(await _enrich_thread_with_bodies(user["id"], t))
+    enriched_domain = []
+    for t in ctx["domain_threads"]:
+        enriched_domain.append(await _enrich_thread_with_bodies(user["id"], t))
+
     # Full current thread (chronological, full bodies)
     current_dump = _dump_thread_full(thread, user_yandex, max_msgs=30, body_cap=2500)
 
-    # Cross-context (same person + same company domain) — FULL bodies, chronologically merged
-    ctx = await _build_draft_context(user["id"], thread)
-    person_blocks = "\n\n".join(_dump_thread_full(t, user_yandex, max_msgs=20, body_cap=1500) for t in ctx["person_threads"]) or "(none)"
-    domain_blocks = "\n\n".join(_dump_thread_full(t, user_yandex, max_msgs=15, body_cap=1200) for t in ctx["domain_threads"]) or "(none)"
+    person_blocks = "\n\n".join(_dump_thread_full(t, user_yandex, max_msgs=20, body_cap=1500) for t in enriched_person) or "(none)"
+    domain_blocks = "\n\n".join(_dump_thread_full(t, user_yandex, max_msgs=15, body_cap=1200) for t in enriched_domain) or "(none)"
 
     import json as _json
     style_json = _json.dumps(style, ensure_ascii=False)[:3500]
@@ -1335,6 +1391,7 @@ async def _generate_campaign_draft_body(user, contact: dict, campaign: dict) -> 
         {"user_id": user["id"], "other_party_addr": contact_email},
         {"_id": 0},
     ).sort("last_at", -1).limit(5).to_list(5)
+    person_threads = [await _enrich_thread_with_bodies(user["id"], t) for t in person_threads]
     domain_threads = []
     if domain:
         domain_threads = await db.threads.find(
@@ -1347,6 +1404,7 @@ async def _generate_campaign_draft_body(user, contact: dict, campaign: dict) -> 
             },
             {"_id": 0},
         ).sort("last_at", -1).limit(5).to_list(5)
+        domain_threads = [await _enrich_thread_with_bodies(user["id"], t) for t in domain_threads]
 
     person_dump = "\n\n".join(_dump_thread_full(t, user_yandex, max_msgs=10, body_cap=900) for t in person_threads) or "(no prior history with this contact)"
     domain_dump = "\n\n".join(_dump_thread_full(t, user_yandex, max_msgs=6, body_cap=700) for t in domain_threads) or "(no other contacts at this company yet)"
