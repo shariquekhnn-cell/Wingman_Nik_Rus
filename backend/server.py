@@ -318,6 +318,77 @@ def _bulk_fetch_uids(imap: imaplib.IMAP4_SSL, uids: list, chunk: int = 100) -> l
     return out
 
 
+def _fetch_uid_chunk_isolated(yandex_email: str, password: str, folder: str, uids: list) -> list:
+    """Open a dedicated IMAP connection and fetch a chunk of UIDs. Used for parallelism."""
+    out = []
+    try:
+        imap = _connect_imap(yandex_email, password)
+        try:
+            imap.select(f'"{folder}"', readonly=True)
+            fetched = _bulk_fetch_uids(imap, uids, chunk=200)
+            for uid_str, raw in fetched:
+                parsed = _parse_imap_message(raw, folder, uid_str)
+                if parsed:
+                    out.append(parsed)
+        finally:
+            try: imap.logout()
+            except Exception: pass
+    except Exception as e:
+        logger.warning(f"isolated chunk fetch error: {e}")
+    return out
+
+
+def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, limit: int, since_uid: int = 0, parallelism: int = 4) -> tuple:
+    """Discover UIDs on one connection, then fetch them in parallel on multiple connections."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    # Step 1: discover UIDs
+    try:
+        imap = _connect_imap(yandex_email, password)
+        try:
+            status_, _ = imap.select(f'"{folder}"', readonly=True)
+            if status_ != "OK":
+                return [], since_uid
+            if since_uid > 0:
+                status_, data = imap.uid("SEARCH", None, f"UID {since_uid + 1}:*")
+            else:
+                status_, data = imap.uid("SEARCH", None, "ALL")
+        finally:
+            try: imap.logout()
+            except Exception: pass
+    except Exception as e:
+        logger.warning(f"discover UIDs failed for {folder}: {e}")
+        return [], since_uid
+    if status_ != "OK" or not data or not data[0]:
+        return [], since_uid
+    uids = data[0].split()
+    if since_uid == 0 and len(uids) > limit:
+        uids = uids[-limit:]
+    if not uids:
+        return [], since_uid
+
+    # Step 2: split into chunks, one per worker
+    n = max(1, min(parallelism, (len(uids) + 399) // 400))
+    chunk_size = (len(uids) + n - 1) // n
+    chunks = [uids[i:i + chunk_size] for i in range(0, len(uids), chunk_size)]
+
+    # Step 3: parallel fetch
+    results = []
+    highest = since_uid
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        futures = [ex.submit(_fetch_uid_chunk_isolated, yandex_email, password, folder, c) for c in chunks]
+        for fut in as_completed(futures):
+            try:
+                chunk_results = fut.result(timeout=600)
+                for r in chunk_results:
+                    results.append(r)
+                    if r["imap_uid"] > highest:
+                        highest = r["imap_uid"]
+            except Exception as e:
+                logger.warning(f"parallel chunk failed: {e}")
+
+    return results, highest
+
+
 def fetch_folder_emails(imap: imaplib.IMAP4_SSL, folder: str, limit: int, since_uid: int = 0) -> tuple:
     """Bulk-fetch emails from a folder.
     If since_uid > 0: incremental — only fetch UIDs greater than since_uid (no limit).
@@ -464,15 +535,22 @@ async def mailbox_sync(user=Depends(get_current_user)):
     password = fernet.decrypt(user["yandex_password_enc"].encode()).decode()
 
     def _sync():
-        imap = _connect_imap(yandex_email, password)
+        # Discover Sent folder name on a quick standalone connection
+        imap_probe = _connect_imap(yandex_email, password)
         try:
-            sent_folder = _find_sent_folder(imap)
-            last_uids = user.get("last_uids") or {}
-            inbox, inbox_last = fetch_folder_emails(imap, "INBOX", 250, since_uid=int(last_uids.get("INBOX") or 0))
-            sent, sent_last = fetch_folder_emails(imap, sent_folder, 250, since_uid=int(last_uids.get(sent_folder) or 0))
+            sent_folder = _find_sent_folder(imap_probe)
         finally:
-            try: imap.logout()
+            try: imap_probe.logout()
             except Exception: pass
+        last_uids = user.get("last_uids") or {}
+        inbox, inbox_last = fetch_folder_emails_parallel(
+            yandex_email, password, "INBOX", limit=20000,
+            since_uid=int(last_uids.get("INBOX") or 0), parallelism=4,
+        )
+        sent, sent_last = fetch_folder_emails_parallel(
+            yandex_email, password, sent_folder, limit=20000,
+            since_uid=int(last_uids.get(sent_folder) or 0), parallelism=4,
+        )
         return inbox, sent, inbox_last, sent_last, sent_folder
 
     try:
@@ -701,7 +779,7 @@ async def analyze_writing_style(user_id: str) -> dict:
     sent = await db.emails.find(
         {"user_id": user_id, "direction": "outbox"},
         {"_id": 0, "body": 1, "subject": 1, "language": 1}
-    ).sort("sent_at", -1).limit(60).to_list(60)
+    ).sort("sent_at", -1).limit(100).to_list(100)
     if not sent:
         return {"summary": "No sent emails available to learn from.", "samples": 0, "languages": []}
     # truncate each body to fit context window comfortably
