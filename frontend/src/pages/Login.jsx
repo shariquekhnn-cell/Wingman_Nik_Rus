@@ -28,15 +28,11 @@ export default function Login() {
   };
 
   return (
-    <div className="min-h-screen grid grid-cols-1 lg:grid-cols-2 bg-white" data-testid="login-page">
+    <div className="min-h-screen grid grid-cols-1 lg:grid-cols-2 bg-[--bg-primary]" data-testid="login-page">
       <div className="flex items-center justify-center px-8 py-12">
         <div className="w-full max-w-md">
           <div className="mb-10">
-            <div className="label-cap mb-3">Yandex Mail Intelligence</div>
-            <h1 className="font-display text-4xl md:text-5xl">Sign in.</h1>
-            <p className="text-sm text-[--text-secondary] mt-3 leading-relaxed">
-              Use your Yandex email + an App Password. We authenticate directly against Yandex — nothing else to set up.
-            </p>
+            <h1 className="font-display text-5xl md:text-6xl">WingMan.</h1>
           </div>
           <form onSubmit={submit} className="space-y-5">
             <div>
@@ -65,7 +61,7 @@ export default function Login() {
             </button>
           </form>
           <div className="mt-8 text-xs text-[--text-tertiary] leading-relaxed">
-            Your app password is encrypted on this device. We never send mail — we only read your inbox/sent and write to your Yandex Drafts folder.
+            Your app password is encrypted on this device.
           </div>
         </div>
       </div>

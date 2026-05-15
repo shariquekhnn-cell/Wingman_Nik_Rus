@@ -82,8 +82,7 @@ export default function Dashboard() {
     <div className="p-8 max-w-[1400px] mx-auto" data-testid="dashboard-page">
       <div className="flex items-end justify-between mb-8 flex-wrap gap-4">
         <div>
-          <div className="label-cap">Control room</div>
-          <h1 className="font-display text-4xl md:text-5xl mt-2">Dashboard</h1>
+          <h1 className="font-display text-4xl md:text-5xl">Dashboard</h1>
         </div>
         <div className="flex gap-3">
           <button data-testid="analyze-style-button" onClick={analyzeStyle} disabled={analyzing} className="btn-secondary inline-flex items-center gap-2">
@@ -104,17 +103,7 @@ export default function Dashboard() {
         <KPI testid="kpi-campaigns" label="Campaigns" value={stats?.campaigns ?? 0} />
       </div>
 
-      {!stats?.total_emails && (
-        <div className="card-swiss bg-[--bg-secondary] mb-6 flex items-center justify-between gap-4" data-testid="welcome-banner">
-          <div>
-            <div className="label-cap">Getting started</div>
-            <p className="text-sm mt-2 max-w-xl">Click <strong>Sync mailbox</strong> to fetch your last 250 inbox + 250 sent emails from Yandex. Then click <strong>Analyze style</strong> so the AI can learn how you write.</p>
-          </div>
-          <button onClick={sync} disabled={syncing} className="btn-primary inline-flex items-center gap-2 shrink-0">
-            <RefreshCw size={14} className={syncing ? "animate-spin" : ""} /> Sync now <ArrowRight size={14} />
-          </button>
-        </div>
-      )}
+      {!stats?.total_emails && null}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="card-swiss" data-testid="writing-style-card">

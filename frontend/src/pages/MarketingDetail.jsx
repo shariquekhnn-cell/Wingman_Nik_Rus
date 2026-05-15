@@ -17,6 +17,7 @@ export default function MarketingDetail() {
   const [busy, setBusy] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
   const [pushing, setPushing] = useState(false);
+  const [q, setQ] = useState("");
 
   const load = async () => {
     try {
@@ -86,6 +87,18 @@ export default function MarketingDetail() {
     } catch { toast.error("Failed"); }
   };
 
+  const filteredDrafts = useMemo(() => {
+    if (!q.trim()) return drafts;
+    const ql = q.toLowerCase();
+    return drafts.filter(d => (
+      (d.to_name || "").toLowerCase().includes(ql) ||
+      (d.to_addr || "").toLowerCase().includes(ql) ||
+      (d.company || "").toLowerCase().includes(ql) ||
+      (d.subject || "").toLowerCase().includes(ql) ||
+      (d.body || "").toLowerCase().includes(ql)
+    ));
+  }, [drafts, q]);
+
   if (!campaign) return <div className="p-8 text-sm">Loading…</div>;
 
   const s = campaign.stats || {};
@@ -119,9 +132,17 @@ export default function MarketingDetail() {
 
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-5 min-h-0">
         <div className="lg:col-span-2 border-r border-[--border-color] overflow-y-auto">
+          {drafts.length > 0 && (
+            <div className="p-3 border-b border-[--border-color] relative bg-[--bg-primary] sticky top-0 z-10">
+              <Search size={13} className="absolute left-6 top-1/2 -translate-y-1/2 text-[--text-tertiary]" />
+              <input data-testid="campaign-contacts-search" value={q} onChange={e => setQ(e.target.value)} placeholder="Search contacts…" className="input-swiss pl-8 !py-2 text-xs" />
+            </div>
+          )}
           {drafts.length === 0 ? (
             <div className="p-8 text-sm text-[--text-secondary]">No drafts.</div>
-          ) : drafts.map(d => (
+          ) : filteredDrafts.length === 0 ? (
+            <div className="p-8 text-sm text-[--text-secondary]">No matches for "{q}".</div>
+          ) : filteredDrafts.map(d => (
             <button key={d.id} onClick={() => pick(d)} className={`w-full text-left px-5 py-4 border-b border-[--border-color] hover:bg-[--bg-secondary] ${selected?.id === d.id ? 'bg-[--bg-secondary]' : ''}`} data-testid={`campaign-draft-${d.id}`}>
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">

@@ -9,8 +9,7 @@ export default function Settings() {
 
   return (
     <div className="p-8 max-w-3xl" data-testid="settings-page">
-      <div className="label-cap">Configuration</div>
-      <h1 className="font-display text-3xl md:text-4xl mt-2 mb-8">Settings</h1>
+      <h1 className="font-display text-3xl md:text-4xl mb-8">Settings</h1>
 
       <div className="card-swiss" data-testid="yandex-card">
         <div className="flex items-start justify-between mb-6 gap-4 flex-wrap">

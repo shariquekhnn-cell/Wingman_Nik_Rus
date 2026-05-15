@@ -183,15 +183,57 @@ export default function MarketingNew() {
             </div>
 
             {audiences.length > 0 && (
-              <div className="card-swiss">
-                <div className="label-cap mb-3">Saved audiences</div>
-                <div className="flex gap-2 flex-wrap">
-                  {audiences.map(a => (
-                    <button key={a.id} onClick={() => loadAudience(a)} className="pill hover:bg-[--bg-secondary] cursor-pointer" data-testid={`audience-${a.id}`}>
-                      {a.name} · {a.contacts?.length || 0}
-                    </button>
-                  ))}
+              <div className="card-swiss !p-0">
+                <div className="px-5 py-3 border-b border-[--border-color] flex items-center justify-between bg-[--bg-secondary]">
+                  <div className="label-cap">Saved audiences & imports</div>
+                  <span className="text-xs text-[--text-tertiary]">{audiences.length}</span>
                 </div>
+                {filteredAudiences.length === 0 ? (
+                  <div className="px-5 py-3 text-xs text-[--text-secondary]">No matches.</div>
+                ) : filteredAudiences.map(a => {
+                  const aid = `aud-${a.id}`;
+                  const open = !!expanded[aid];
+                  const selCount = (a.contacts || []).filter(x => selected[x.email.toLowerCase()]).length;
+                  return (
+                    <div key={a.id} className="border-b border-[--border-color] last:border-0" data-testid={`audience-row-${a.id}`}>
+                      <div className="flex items-center gap-2 px-5 py-3 hover:bg-[--bg-secondary]">
+                        <button onClick={() => setExpanded(p => ({ ...p, [aid]: !p[aid] }))} className="flex items-center gap-3 min-w-0 flex-1 text-left">
+                          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                          <div className="min-w-0">
+                            <div className="text-sm font-semibold truncate flex items-center gap-2">
+                              {a.name}
+                              {a.imported && <span className="pill !py-0 text-[10px]">IMPORTED</span>}
+                            </div>
+                            <div className="text-xs text-[--text-tertiary] truncate">{a.contacts?.length || 0} contacts</div>
+                          </div>
+                        </button>
+                        {selCount > 0 && <span className="pill pill-blue !py-0 shrink-0">{selCount} selected</span>}
+                        <button onClick={async (e) => { e.stopPropagation(); if (!window.confirm(`Delete audience "${a.name}"?`)) return; await api.delete(`/audiences/${a.id}`); setAudiences(prev => prev.filter(x => x.id !== a.id)); toast.success("Deleted"); }} className="p-1.5 text-[--text-tertiary] hover:text-[--accent-alert]" title="Delete audience" data-testid={`delete-audience-${a.id}`}>
+                          <X size={12} />
+                        </button>
+                      </div>
+                      {open && (
+                        <div className="border-t border-[--border-color] bg-[--bg-secondary]">
+                          <div className="flex gap-3 px-5 py-2 text-xs">
+                            <button onClick={() => selectAllInCompany({ contacts: a.contacts, company: a.name, domain: a.name })} className="text-[--accent-primary] hover:underline">Select all</button>
+                            <button onClick={() => clearAllInCompany({ contacts: a.contacts })} className="text-[--text-secondary] hover:underline">Clear</button>
+                          </div>
+                          {(a.contacts || []).map(x => {
+                            const k = (x.email || "").toLowerCase();
+                            const isSel = !!selected[k];
+                            return (
+                              <label key={k} className="flex items-center gap-3 px-5 py-2 hover:bg-[--bg-primary] cursor-pointer text-sm" data-testid={`audience-contact-${k}`}>
+                                <input type="checkbox" checked={isSel} onChange={() => toggleContact(x, x.company || a.name, x.domain || "")} />
+                                <span className="font-medium">{x.name || "(no name)"}</span>
+                                <span className="text-[--text-tertiary] font-mono text-xs">{x.email}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
 

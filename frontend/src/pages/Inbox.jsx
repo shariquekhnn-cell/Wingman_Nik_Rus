@@ -57,8 +57,7 @@ export default function Inbox() {
       <div className="px-8 pt-8 pb-4 border-b border-[--border-color]">
         <div className="flex items-end justify-between flex-wrap gap-4">
           <div>
-            <div className="label-cap">Mailbox · Threads</div>
-            <h1 className="font-display text-3xl md:text-4xl mt-2">{tab === "inbox" ? "Inbox" : "Outbox"}</h1>
+            <h1 className="font-display text-3xl md:text-4xl">{tab === "inbox" ? "Inbox" : "Outbox"}</h1>
           </div>
           <div className="flex gap-6 border-b border-[--border-color]">
             <button data-testid="tab-inbox" onClick={() => setTab("inbox")} className={`pb-2 text-sm font-semibold ${tab==='inbox'?'border-b-2 border-[--accent-primary] text-[--text-primary]':'text-[--text-secondary]'}`}>Inbox</button>

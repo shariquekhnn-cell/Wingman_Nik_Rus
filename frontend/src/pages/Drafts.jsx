@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api } from "../lib/api";
 import { toast } from "sonner";
-import { Save, CloudUpload, Trash2, FileEdit, RefreshCw, Loader2 } from "lucide-react";
+import { Save, CloudUpload, Trash2, FileEdit, RefreshCw, Loader2, Search } from "lucide-react";
 import { fmtLocal } from "../lib/dt";
 
 export default function Drafts() {
@@ -13,6 +13,7 @@ export default function Drafts() {
   const [instructions, setInstructions] = useState("");
   const [busy, setBusy] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
+  const [q, setQ] = useState("");
   const [params] = useSearchParams();
 
   const load = async () => {
@@ -97,14 +98,23 @@ export default function Drafts() {
     } catch { toast.error("Failed to clear"); }
   };
 
+  const filteredDrafts = useMemo(() => {
+    if (!q.trim()) return drafts;
+    const ql = q.toLowerCase();
+    return drafts.filter(d => (
+      (d.to_name || "").toLowerCase().includes(ql) ||
+      (d.to_addr || "").toLowerCase().includes(ql) ||
+      (d.subject || "").toLowerCase().includes(ql) ||
+      (d.body || "").toLowerCase().includes(ql)
+    ));
+  }, [drafts, q]);
+
   return (
     <div className="h-screen flex flex-col" data-testid="drafts-page">
       <div className="px-8 pt-8 pb-5 border-b border-[--border-color]">
         <div className="flex items-end justify-between gap-4 flex-wrap">
           <div>
-            <div className="label-cap">Generated · Editable</div>
-            <h1 className="font-display text-3xl md:text-4xl mt-2">Drafts</h1>
-            <p className="text-sm text-[--text-secondary] mt-2">Proofread, edit, regenerate. Push to your Yandex Drafts folder when ready. <strong>We never send</strong> — you do that from Yandex.</p>
+            <h1 className="font-display text-3xl md:text-4xl">Drafts</h1>
           </div>
           {drafts.length > 0 && (
             <button data-testid="clear-all-drafts-button" onClick={clearAll} className="btn-secondary inline-flex items-center gap-2 !text-[--accent-alert] !border-[--accent-alert] hover:!bg-red-50">
@@ -112,13 +122,21 @@ export default function Drafts() {
             </button>
           )}
         </div>
+        {drafts.length > 0 && (
+          <div className="mt-4 max-w-md relative">
+            <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-[--text-tertiary]" />
+            <input data-testid="drafts-search-input" value={q} onChange={e => setQ(e.target.value)} placeholder="Search drafts by recipient, subject, body…" className="input-swiss pl-9" />
+          </div>
+        )}
       </div>
 
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-5 min-h-0">
         <div className="lg:col-span-2 border-r border-[--border-color] overflow-y-auto">
           {drafts.length === 0 ? (
             <div className="p-8 text-sm text-[--text-secondary]">No drafts yet. Open a thread in Mailbox and click "Generate draft".</div>
-          ) : drafts.map(d => (
+          ) : filteredDrafts.length === 0 ? (
+            <div className="p-8 text-sm text-[--text-secondary]">No drafts match "{q}".</div>
+          ) : filteredDrafts.map(d => (
             <div
               key={d.id}
               data-testid={`draft-row-${d.id}`}

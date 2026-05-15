@@ -1,14 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useMemo } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
 import { toast } from "sonner";
-import { Plus, BarChart3, Mail, MailCheck, Reply, AlertTriangle, RefreshCw, Trash2 } from "lucide-react";
+import { Plus, BarChart3, Mail, MailCheck, Reply, AlertTriangle, RefreshCw, Trash2, Search } from "lucide-react";
 import { fmtLocal } from "../lib/dt";
 
 export default function Marketing() {
   const nav = useNavigate();
   const [campaigns, setCampaigns] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [q, setQ] = useState("");
 
   const load = async () => {
     setLoading(true);
@@ -35,18 +36,29 @@ export default function Marketing() {
     load();
   };
 
+  const filtered = useMemo(() => {
+    if (!q.trim()) return campaigns;
+    const ql = q.toLowerCase();
+    return campaigns.filter(c => (c.name || "").toLowerCase().includes(ql) || (c.subject || "").toLowerCase().includes(ql));
+  }, [campaigns, q]);
+
   return (
     <div className="p-8 max-w-[1400px] mx-auto" data-testid="marketing-page">
       <div className="flex items-end justify-between mb-8 flex-wrap gap-4">
         <div>
-          <div className="label-cap">Email marketing</div>
-          <h1 className="font-display text-4xl md:text-5xl mt-2">Campaigns</h1>
-          <p className="text-sm text-[--text-secondary] mt-2">Personalized outreach to multiple contacts — one draft per person, in your voice.</p>
+          <h1 className="font-display text-4xl md:text-5xl">Campaigns</h1>
         </div>
         <button data-testid="new-campaign-button" onClick={() => nav("/marketing/new")} className="btn-primary inline-flex items-center gap-2">
           <Plus size={14} /> New campaign
         </button>
       </div>
+
+      {campaigns.length > 0 && (
+        <div className="mb-4 max-w-md relative">
+          <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-[--text-tertiary]" />
+          <input data-testid="campaigns-search-input" value={q} onChange={e => setQ(e.target.value)} placeholder="Search campaigns by name or subject…" className="input-swiss pl-9" />
+        </div>
+      )}
 
       {loading ? (
         <div className="card-swiss text-sm text-[--text-secondary]">Loading…</div>
@@ -57,9 +69,11 @@ export default function Marketing() {
           <p className="text-sm text-[--text-secondary] mt-2">Create your first one to send personalized emails to multiple contacts.</p>
           <button onClick={() => nav("/marketing/new")} className="btn-primary mt-6">+ New campaign</button>
         </div>
+      ) : filtered.length === 0 ? (
+        <div className="card-swiss text-sm text-[--text-secondary] text-center py-8">No campaigns match "{q}".</div>
       ) : (
         <div className="space-y-3">
-          {campaigns.map(c => {
+          {filtered.map(c => {
             const s = c.stats || {};
             const replyRate = s.pushed_to_yandex ? Math.round(((s.replied || 0) / s.pushed_to_yandex) * 100) : 0;
             return (

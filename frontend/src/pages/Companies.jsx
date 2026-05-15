@@ -29,8 +29,7 @@ export default function Companies() {
     <div className="p-8 max-w-[1400px] mx-auto" data-testid="companies-page">
       <div className="flex items-end justify-between mb-6 flex-wrap gap-4">
         <div>
-          <div className="label-cap">Auto-extracted</div>
-          <h1 className="font-display text-3xl md:text-4xl mt-2">Companies</h1>
+          <h1 className="font-display text-3xl md:text-4xl">Companies</h1>
           <p className="text-sm text-[--text-secondary] mt-2">{rows.length} companies tracked across your mailbox. Click a row to see all contacts.</p>
         </div>
         <button data-testid="export-csv-button" onClick={exportCsv} className="btn-primary inline-flex items-center gap-2">

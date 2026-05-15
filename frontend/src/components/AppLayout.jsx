@@ -1,9 +1,10 @@
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import { useState } from "react";
 import { useAuth } from "../context/AuthContext";
+import { useTheme } from "../context/ThemeContext";
 import { api } from "../lib/api";
 import { toast } from "sonner";
-import { LayoutDashboard, Inbox, FileEdit, Building2, Settings, LogOut, Mail, Trash2, X, Megaphone } from "lucide-react";
+import { LayoutDashboard, Inbox, FileEdit, Building2, Settings, LogOut, Mail, Trash2, X, Megaphone, Sun, Moon } from "lucide-react";
 
 const NavItem = ({ to, icon: Icon, label, testid }) => (
   <NavLink
@@ -25,6 +26,7 @@ const NavItem = ({ to, icon: Icon, label, testid }) => (
 
 export default function AppLayout() {
   const { user, logout, refresh } = useAuth();
+  const { theme, toggle: toggleTheme } = useTheme();
   const nav = useNavigate();
   const [showReset, setShowReset] = useState(false);
   const [forgetCreds, setForgetCreds] = useState(false);
@@ -47,15 +49,14 @@ export default function AppLayout() {
 
   return (
     <div className="min-h-screen flex bg-[--bg-primary]" data-testid="app-layout">
-      <aside className="w-64 shrink-0 bg-white border-r border-[--border-color] flex flex-col">
+      <aside className="w-64 shrink-0 bg-[--bg-primary] border-r border-[--border-color] flex flex-col">
         <div className="px-6 py-7 border-b border-[--border-color]">
           <div className="flex items-center gap-2">
             <div className="w-7 h-7 bg-[--accent-primary] flex items-center justify-center">
               <Mail size={16} className="text-white" />
             </div>
             <div>
-              <div className="font-display text-base leading-none">MAILSENSE</div>
-              <div className="label-cap mt-1">Yandex AI Parser</div>
+              <div className="font-display text-base leading-none">WingMan</div>
             </div>
           </div>
         </div>
@@ -68,6 +69,10 @@ export default function AppLayout() {
           <NavItem to="/settings" icon={Settings} label="Settings" testid="nav-settings" />
         </nav>
         <div className="border-t border-[--border-color] p-4 space-y-3">
+          <button data-testid="theme-toggle-button" onClick={toggleTheme} className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold border border-[--border-color] hover:bg-[--bg-secondary] transition-colors">
+            {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
+            {theme === "dark" ? "Light mode" : "Dark mode"}
+          </button>
           <button data-testid="reset-data-button" onClick={() => setShowReset(true)} className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-[--accent-alert] border border-[--accent-alert] hover:bg-red-50 transition-colors">
             <Trash2 size={13} /> Reset all data
           </button>
