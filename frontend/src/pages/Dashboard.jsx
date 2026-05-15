@@ -95,12 +95,13 @@ export default function Dashboard() {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4 mb-6">
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-4 mb-6">
         <KPI testid="kpi-total" label="Total emails" value={stats?.total_emails ?? 0} hint={stats?.last_synced_at ? `Synced ${fmtLocal(stats.last_synced_at)}` : "Never synced"} />
         <KPI testid="kpi-threads" label="Threads" value={stats?.threads ?? 0} />
         <KPI testid="kpi-inbox" label="Inbox" value={stats?.inbox ?? 0} />
         <KPI testid="kpi-outbox" label="Outbox" value={stats?.outbox ?? 0} />
         <KPI testid="kpi-drafts" label="Drafts" value={stats?.drafts ?? 0} hint={`${stats?.companies ?? 0} companies`} />
+        <KPI testid="kpi-campaigns" label="Campaigns" value={stats?.campaigns ?? 0} />
       </div>
 
       {!stats?.total_emails && (

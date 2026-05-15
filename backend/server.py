@@ -75,6 +75,35 @@ class ResetIn(BaseModel):
     forget_credentials: bool = False
 
 
+class CampaignContactIn(BaseModel):
+    email: str
+    name: Optional[str] = ""
+    company: Optional[str] = ""
+    domain: Optional[str] = ""
+
+class CampaignCreateIn(BaseModel):
+    name: str
+    subject: str
+    brief: str
+    tone: Optional[str] = "warm"
+    language_mode: Optional[str] = "auto"  # auto | en | ru
+    use_user_style: bool = True
+    exclude_recent_days: int = 14
+    contacts: List[CampaignContactIn]
+    save_audience_as: Optional[str] = None  # if set, also save audience
+
+class AudienceCreateIn(BaseModel):
+    name: str
+    contacts: List[CampaignContactIn]
+
+class CampaignDraftEditIn(BaseModel):
+    subject: Optional[str] = None
+    body: Optional[str] = None
+
+class CampaignRegenerateIn(BaseModel):
+    instructions: Optional[str] = None
+
+
 # ---------- Auth helpers ----------
 def make_token(user_id: str) -> str:
     payload = {"sub": user_id, "exp": datetime.now(timezone.utc) + timedelta(days=30)}
@@ -531,6 +560,12 @@ async def mailbox_sync(user=Depends(get_current_user)):
             "display_name": user_display_name or user_yandex.split("@")[0],
         }},
     )
+
+    # Refresh campaign stats (reply / sent / bounce detection)
+    try:
+        await _refresh_campaign_stats(user["id"])
+    except Exception as ex:
+        logger.warning(f"campaign stats refresh failed: {ex}")
     return {
         "inbox": len(inbox),
         "outbox": len(sent),
@@ -973,6 +1008,7 @@ async def stats(user=Depends(get_current_user)):
     async for row in db.emails.aggregate(pipeline):
         langs.append({"language": row["_id"] or "unknown", "count": row["count"]})
     u = await db.users.find_one({"id": uid}, {"_id": 0, "last_synced_at": 1})
+    campaigns_count = await db.campaigns.count_documents({"user_id": uid})
     return {
         "total_emails": total_emails,
         "inbox": inbox,
@@ -980,9 +1016,528 @@ async def stats(user=Depends(get_current_user)):
         "threads": threads,
         "drafts": drafts,
         "companies": companies,
+        "campaigns": campaigns_count,
         "languages": langs,
         "last_synced_at": u.get("last_synced_at") if u else None,
     }
+
+
+# ---------- Audiences ----------
+@api_router.get("/audiences")
+async def list_audiences(user=Depends(get_current_user)):
+    return await db.audiences.find({"user_id": user["id"]}, {"_id": 0}).sort("created_at", -1).to_list(200)
+
+@api_router.post("/audiences")
+async def create_audience(data: AudienceCreateIn, user=Depends(get_current_user)):
+    aud = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "name": data.name,
+        "contacts": [c.model_dump() for c in data.contacts],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.audiences.insert_one(aud)
+    aud.pop("_id", None)
+    return aud
+
+@api_router.delete("/audiences/{audience_id}")
+async def delete_audience(audience_id: str, user=Depends(get_current_user)):
+    await db.audiences.delete_one({"id": audience_id, "user_id": user["id"]})
+    return {"ok": True}
+
+@api_router.post("/audiences/import-csv")
+async def import_csv(file_b64: str = "", csv_text: str = "", audience_name: str = "Imported", user=Depends(get_current_user)):
+    """Import contacts from CSV text. Columns: email,name,company,domain. Email is required."""
+    import base64
+    raw = csv_text
+    if not raw and file_b64:
+        try:
+            raw = base64.b64decode(file_b64).decode("utf-8", errors="replace")
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid base64 file")
+    if not raw:
+        raise HTTPException(status_code=400, detail="Provide csv_text or file_b64")
+    reader = csv.DictReader(io.StringIO(raw))
+    contacts = []
+    for row in reader:
+        # Case-insensitive column lookup
+        row_lc = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+        email = row_lc.get("email") or row_lc.get("e-mail") or ""
+        if not email or "@" not in email:
+            continue
+        name = row_lc.get("name") or row_lc.get("first_name") or ""
+        company = row_lc.get("company") or ""
+        domain = email.split("@", 1)[1].lower()
+        if not company:
+            company = domain.split(".")[0].title()
+        contacts.append({"email": email.lower(), "name": name, "company": company, "domain": domain})
+    if not contacts:
+        raise HTTPException(status_code=400, detail="No valid rows (need an 'email' column)")
+    aud = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "name": audience_name,
+        "contacts": contacts,
+        "imported": True,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.audiences.insert_one(aud)
+    aud.pop("_id", None)
+    return {"audience": aud, "count": len(contacts)}
+
+
+# ---------- Campaign helpers ----------
+async def _last_contact_dates(user_id: str, emails: list) -> dict:
+    """Return {email: latest_outbound_iso} for given list of contact emails."""
+    if not emails:
+        return {}
+    pipeline = [
+        {"$match": {"user_id": user_id, "direction": "outbox", "to_addr": {"$in": list(emails)}}},
+        {"$group": {"_id": "$to_addr", "last": {"$max": "$sent_at"}}},
+    ]
+    out = {}
+    async for row in db.emails.aggregate(pipeline):
+        out[row["_id"]] = row["last"]
+    return out
+
+
+def _personalize(text: str, contact: dict) -> str:
+    email = contact.get("email", "")
+    name = contact.get("name", "") or email.split("@")[0]
+    first = name.split(" ")[0] if name else email.split("@")[0]
+    company = contact.get("company", "") or contact.get("domain", "").split(".")[0].title()
+    return (text or "") \
+        .replace("{{first_name}}", first) \
+        .replace("{{name}}", name) \
+        .replace("{{company}}", company) \
+        .replace("{{email}}", email)
+
+
+async def _generate_campaign_draft_body(user, contact: dict, campaign: dict) -> tuple:
+    """Generate one campaign draft body for one contact. Returns (subject, body, language)."""
+    u = await db.users.find_one({"id": user["id"]}, {"_id": 0})
+    style = u.get("style_profile") if campaign.get("use_user_style", True) else None
+    user_yandex = (u.get("yandex_email") or "").lower()
+    user_name = u.get("display_name") or user_yandex.split("@")[0]
+
+    # Determine language: auto = use latest thread language with this contact; default en
+    contact_email = contact["email"].lower()
+    lang_mode = campaign.get("language_mode", "auto")
+    if lang_mode == "en":
+        lang = "en"
+    elif lang_mode == "ru":
+        lang = "ru"
+    else:
+        t = await db.threads.find_one(
+            {"user_id": user["id"], "other_party_addr": contact_email},
+            {"_id": 0, "language": 1},
+            sort=[("last_at", -1)],
+        )
+        lang = (t or {}).get("language") or "en"
+
+    # Pull recent threads with this contact + same-domain context for facts
+    domain = contact.get("domain") or (contact_email.split("@")[1] if "@" in contact_email else "")
+    person_threads = await db.threads.find(
+        {"user_id": user["id"], "other_party_addr": contact_email},
+        {"_id": 0},
+    ).sort("last_at", -1).limit(5).to_list(5)
+    domain_threads = []
+    if domain:
+        domain_threads = await db.threads.find(
+            {
+                "user_id": user["id"],
+                "$and": [
+                    {"other_party_addr": {"$regex": f"@{re.escape(domain)}$"}},
+                    {"other_party_addr": {"$ne": contact_email}},
+                ],
+            },
+            {"_id": 0},
+        ).sort("last_at", -1).limit(5).to_list(5)
+
+    person_dump = "\n\n".join(_dump_thread_full(t, user_yandex, max_msgs=10, body_cap=900) for t in person_threads) or "(no prior history with this contact)"
+    domain_dump = "\n\n".join(_dump_thread_full(t, user_yandex, max_msgs=6, body_cap=700) for t in domain_threads) or "(no other contacts at this company yet)"
+
+    import json as _json
+    style_json = _json.dumps(style or {}, ensure_ascii=False)[:3000] if style else "(no style profile yet — use a professional yet warm tone)"
+
+    personalized_subject = _personalize(campaign["subject"], contact)
+    personalized_brief = _personalize(campaign["brief"], contact)
+
+    prompt = f"""=== YOUR IDENTITY ===
+You are writing AS: **{user_name}** <{user_yandex}>. Never sign with another name.
+
+=== CAMPAIGN ===
+Campaign name (internal): {campaign['name']}
+Subject line (already chosen — DO NOT change): {personalized_subject}
+Desired tone: {campaign.get('tone','warm')}
+Language: {lang}
+
+=== USER WRITING STYLE PROFILE ===
+{style_json}
+
+=== RECIPIENT ===
+Name: {contact.get('name','')}
+Email: {contact_email}
+Company: {contact.get('company','')}
+Domain: {domain}
+
+=== RECENT CONVERSATIONS WITH THIS RECIPIENT ===
+{person_dump}
+
+=== OTHER CONTACTS AT {domain} ===
+{domain_dump}
+
+=== CAMPAIGN BRIEF (instructions for what to write) ===
+{personalized_brief}
+
+=== RULES (NON-NEGOTIABLE) ===
+1. Write in {lang}. Match {user_name}'s writing style above.
+2. Use ONLY facts from the brief and the conversations above. Do NOT invent prices, dates, names, commitments not mentioned.
+3. If the brief contains placeholders that are already filled, do NOT leave any remaining {{ }} placeholders.
+4. Output ONLY the email BODY in plain text. No subject. No markdown. No preamble. No "[your name]" — sign as {user_name} if a signature is in the style profile.
+5. Keep it concise. Do not pad with filler.
+6. Open with an appropriate greeting matching the recipient's name and the style profile. Close with a clear next-step / CTA if the brief asks for one.
+
+Now write the email body."""
+
+    chat = LlmChat(
+        api_key=EMERGENT_LLM_KEY,
+        session_id=f"campaign-{campaign['id']}-{contact_email}-{uuid.uuid4()}",
+        system_message=(
+            f"You are an expert email-marketing copywriter writing on behalf of {user_name} <{user_yandex}>. "
+            f"You write ONE personalized email per recipient. "
+            f"You are factually grounded — never invent details. "
+            f"You match the user's writing style and reply in the specified language. "
+            f"Output ONLY the email body in plain text."
+        ),
+    ).with_model("openai", "gpt-5.2")
+
+    try:
+        body = await chat.send_message(UserMessage(text=prompt))
+    except Exception as ex:
+        raise HTTPException(status_code=500, detail=f"LLM failed for {contact_email}: {ex}")
+
+    return personalized_subject, (body or "").strip(), lang
+
+
+# ---------- Campaigns ----------
+@api_router.post("/campaigns/preflight")
+async def campaigns_preflight(data: CampaignCreateIn, user=Depends(get_current_user)):
+    """Check contacts: how many are 'recently contacted' (within exclude_recent_days)."""
+    emails = [c.email.lower() for c in data.contacts]
+    if not emails:
+        return {"total": 0, "recently_contacted": [], "ok_to_send": [], "daily_limit_warning": False}
+    last = await _last_contact_dates(user["id"], emails)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=int(data.exclude_recent_days or 0))
+    recent = []
+    ok = []
+    for c in data.contacts:
+        em = c.email.lower()
+        last_iso = last.get(em)
+        if last_iso:
+            try:
+                dt = datetime.fromisoformat(last_iso.replace("Z", "+00:00"))
+                if dt > cutoff:
+                    recent.append({"email": em, "last_contacted": last_iso})
+                    continue
+            except Exception:
+                pass
+        ok.append(em)
+    return {
+        "total": len(emails),
+        "recently_contacted": recent,
+        "ok_to_send": ok,
+        "daily_limit_warning": len(ok) > 150,
+        "daily_limit_count": len(ok),
+    }
+
+
+@api_router.post("/campaigns")
+async def create_campaign(data: CampaignCreateIn, user=Depends(get_current_user)):
+    """Create campaign + generate one draft per contact (after applying recency filter)."""
+    if not data.contacts:
+        raise HTTPException(status_code=400, detail="Pick at least one contact")
+
+    # Apply recency filter (skip recently contacted)
+    emails = [c.email.lower() for c in data.contacts]
+    last_map = await _last_contact_dates(user["id"], emails)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=int(data.exclude_recent_days or 0))
+    filtered = []
+    skipped = []
+    for c in data.contacts:
+        em = c.email.lower()
+        last_iso = last_map.get(em)
+        if last_iso and data.exclude_recent_days > 0:
+            try:
+                dt = datetime.fromisoformat(last_iso.replace("Z", "+00:00"))
+                if dt > cutoff:
+                    skipped.append(em)
+                    continue
+            except Exception:
+                pass
+        filtered.append(c)
+
+    if not filtered:
+        raise HTTPException(status_code=400, detail=f"All {len(data.contacts)} contacts were emailed in the last {data.exclude_recent_days} days. Adjust the recency filter.")
+
+    campaign_id = str(uuid.uuid4())
+    campaign_doc = {
+        "id": campaign_id,
+        "user_id": user["id"],
+        "name": data.name,
+        "subject": data.subject,
+        "brief": data.brief,
+        "tone": data.tone or "warm",
+        "language_mode": data.language_mode or "auto",
+        "use_user_style": data.use_user_style,
+        "exclude_recent_days": data.exclude_recent_days,
+        "contacts_skipped": skipped,
+        "drafts": [],
+        "stats": {"total": 0, "pushed_to_yandex": 0, "sent": 0, "replied": 0, "bounced": 0},
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    # Generate drafts (sequential to avoid Yandex/LLM bursts; small N expected per campaign)
+    drafts = []
+    for c in filtered:
+        contact = c.model_dump()
+        try:
+            subject, body, lang = await _generate_campaign_draft_body(user, contact, campaign_doc)
+        except HTTPException as he:
+            logger.warning(f"campaign draft failed for {contact['email']}: {he.detail}")
+            continue
+        draft_id = str(uuid.uuid4())
+        draft = {
+            "id": draft_id,
+            "user_id": user["id"],
+            "campaign_id": campaign_id,
+            "to_addr": contact["email"].lower(),
+            "to_name": contact.get("name", ""),
+            "company": contact.get("company", ""),
+            "domain": contact.get("domain", ""),
+            "subject": subject,
+            "body": body,
+            "language": lang,
+            "saved_to_yandex": False,
+            "yandex_message_id": "",
+            "status": "pending",
+            "sent_at": None,
+            "replied_at": None,
+            "bounced_at": None,
+            "original_subject": "",
+            "original_snippet": "",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        await db.drafts.insert_one(draft)
+        drafts.append({k: v for k, v in draft.items() if k != "_id"})
+
+    campaign_doc["drafts"] = [d["id"] for d in drafts]
+    campaign_doc["stats"]["total"] = len(drafts)
+    await db.campaigns.insert_one(campaign_doc)
+
+    # Save audience if requested
+    if data.save_audience_as:
+        await db.audiences.insert_one({
+            "id": str(uuid.uuid4()),
+            "user_id": user["id"],
+            "name": data.save_audience_as,
+            "contacts": [c.model_dump() for c in data.contacts],
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+
+    campaign_doc.pop("_id", None)
+    return {"campaign": campaign_doc, "drafts": drafts, "skipped": skipped}
+
+
+@api_router.get("/campaigns")
+async def list_campaigns(user=Depends(get_current_user)):
+    return await db.campaigns.find({"user_id": user["id"]}, {"_id": 0}).sort("created_at", -1).to_list(200)
+
+
+@api_router.get("/campaigns/{campaign_id}")
+async def get_campaign(campaign_id: str, user=Depends(get_current_user)):
+    c = await db.campaigns.find_one({"id": campaign_id, "user_id": user["id"]}, {"_id": 0})
+    if not c:
+        raise HTTPException(status_code=404, detail="Not found")
+    drafts = await db.drafts.find({"campaign_id": campaign_id, "user_id": user["id"]}, {"_id": 0}).to_list(1000)
+    return {"campaign": c, "drafts": drafts}
+
+
+@api_router.put("/campaigns/{campaign_id}/drafts/{draft_id}")
+async def edit_campaign_draft(campaign_id: str, draft_id: str, data: CampaignDraftEditIn, user=Depends(get_current_user)):
+    update = {k: v for k, v in data.model_dump(exclude_none=True).items()}
+    if update:
+        await db.drafts.update_one(
+            {"id": draft_id, "user_id": user["id"], "campaign_id": campaign_id},
+            {"$set": update},
+        )
+    return await db.drafts.find_one({"id": draft_id, "user_id": user["id"]}, {"_id": 0})
+
+
+@api_router.post("/campaigns/{campaign_id}/drafts/{draft_id}/regenerate")
+async def regenerate_campaign_draft(campaign_id: str, draft_id: str, data: CampaignRegenerateIn, user=Depends(get_current_user)):
+    c = await db.campaigns.find_one({"id": campaign_id, "user_id": user["id"]}, {"_id": 0})
+    if not c:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    d = await db.drafts.find_one({"id": draft_id, "user_id": user["id"], "campaign_id": campaign_id}, {"_id": 0})
+    if not d:
+        raise HTTPException(status_code=404, detail="Draft not found")
+    contact = {"email": d["to_addr"], "name": d.get("to_name", ""), "company": d.get("company", ""), "domain": d.get("domain", "")}
+    # Apply per-draft instruction override on top of campaign brief
+    if data.instructions:
+        c = {**c, "brief": (c.get("brief", "") + "\n\nADDITIONAL INSTRUCTION FROM USER: " + data.instructions)}
+    subject, body, lang = await _generate_campaign_draft_body(user, contact, c)
+    await db.drafts.update_one(
+        {"id": draft_id, "user_id": user["id"]},
+        {"$set": {"subject": subject, "body": body, "language": lang, "status": "edited"}},
+    )
+    return await db.drafts.find_one({"id": draft_id, "user_id": user["id"]}, {"_id": 0})
+
+
+@api_router.delete("/campaigns/{campaign_id}/drafts/{draft_id}")
+async def delete_campaign_draft(campaign_id: str, draft_id: str, user=Depends(get_current_user)):
+    await db.drafts.delete_one({"id": draft_id, "user_id": user["id"], "campaign_id": campaign_id})
+    await db.campaigns.update_one(
+        {"id": campaign_id, "user_id": user["id"]},
+        {"$pull": {"drafts": draft_id}, "$inc": {"stats.total": -1}},
+    )
+    return {"ok": True}
+
+
+@api_router.post("/campaigns/{campaign_id}/push-all")
+async def push_campaign_to_yandex(campaign_id: str, user=Depends(get_current_user)):
+    c = await db.campaigns.find_one({"id": campaign_id, "user_id": user["id"]}, {"_id": 0})
+    if not c:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    if not user.get("yandex_password_enc"):
+        raise HTTPException(status_code=400, detail="Yandex not connected. Sign in again.")
+    drafts = await db.drafts.find(
+        {"campaign_id": campaign_id, "user_id": user["id"], "saved_to_yandex": {"$ne": True}},
+        {"_id": 0},
+    ).to_list(1000)
+    if not drafts:
+        return {"pushed": 0, "failed": 0}
+
+    password = fernet.decrypt(user["yandex_password_enc"].encode()).decode()
+    pushed, failed, errors = 0, 0, []
+
+    def _push_all():
+        nonlocal pushed, failed
+        imap = _connect_imap(user["yandex_email"], password)
+        try:
+            for d in drafts:
+                ok, err = save_draft_to_yandex(
+                    imap,
+                    from_addr=user["yandex_email"], from_name=user.get("display_name") or "",
+                    to_addr=d["to_addr"], to_name=d.get("to_name", ""),
+                    subject=d["subject"], body=d["body"],
+                )
+                if ok:
+                    pushed += 1
+                else:
+                    failed += 1
+                    errors.append({"to": d["to_addr"], "error": err})
+        finally:
+            try: imap.logout()
+            except Exception: pass
+
+    await asyncio.get_event_loop().run_in_executor(None, _push_all)
+
+    # Mark pushed drafts
+    if pushed:
+        await db.drafts.update_many(
+            {"campaign_id": campaign_id, "user_id": user["id"], "saved_to_yandex": {"$ne": True}},
+            {"$set": {"saved_to_yandex": True, "status": "pushed", "saved_at": datetime.now(timezone.utc).isoformat()}},
+        )
+        await db.campaigns.update_one(
+            {"id": campaign_id, "user_id": user["id"]},
+            {"$inc": {"stats.pushed_to_yandex": pushed}},
+        )
+    return {"pushed": pushed, "failed": failed, "errors": errors[:10]}
+
+
+async def _refresh_campaign_stats(user_id: str, campaign_id: Optional[str] = None):
+    """Detect sent / replied / bounced based on synced data."""
+    query = {"user_id": user_id}
+    if campaign_id:
+        query["id"] = campaign_id
+    campaigns = await db.campaigns.find(query, {"_id": 0}).to_list(500)
+    for c in campaigns:
+        drafts = await db.drafts.find({"campaign_id": c["id"], "user_id": user_id}, {"_id": 0}).to_list(1000)
+        stats = {"total": len(drafts), "pushed_to_yandex": 0, "sent": 0, "replied": 0, "bounced": 0}
+        for d in drafts:
+            if d.get("saved_to_yandex"):
+                stats["pushed_to_yandex"] += 1
+            to_addr = (d.get("to_addr") or "").lower()
+            campaign_dt = c.get("created_at", "")
+            # SENT: outbound email to this contact after campaign created
+            sent_msg = await db.emails.find_one(
+                {"user_id": user_id, "direction": "outbox", "to_addr": to_addr, "sent_at": {"$gt": campaign_dt}},
+                {"_id": 0, "sent_at": 1, "subject": 1},
+                sort=[("sent_at", 1)],
+            )
+            # REPLIED: inbound from this contact after campaign created
+            reply_msg = await db.emails.find_one(
+                {"user_id": user_id, "direction": "inbox", "from_addr": to_addr, "sent_at": {"$gt": campaign_dt}},
+                {"_id": 0, "sent_at": 1},
+                sort=[("sent_at", 1)],
+            )
+            # BOUNCED: any inbound from mailer-daemon mentioning this address after campaign
+            bounce_msg = await db.emails.find_one(
+                {
+                    "user_id": user_id,
+                    "direction": "inbox",
+                    "sent_at": {"$gt": campaign_dt},
+                    "$and": [
+                        {"$or": [
+                            {"from_addr": {"$regex": "mailer-daemon|postmaster", "$options": "i"}},
+                            {"subject": {"$regex": "delivery (status|failure)|undeliverable|returned mail|mail delivery failed", "$options": "i"}},
+                        ]},
+                        {"$or": [
+                            {"body": {"$regex": re.escape(to_addr), "$options": "i"}},
+                            {"snippet": {"$regex": re.escape(to_addr), "$options": "i"}},
+                        ]},
+                    ],
+                },
+                {"_id": 0, "sent_at": 1},
+            )
+            status = d.get("status", "pending")
+            updates = {}
+            if bounce_msg:
+                stats["bounced"] += 1
+                updates["status"] = "bounced"
+                updates["bounced_at"] = bounce_msg["sent_at"]
+            elif reply_msg:
+                stats["replied"] += 1
+                updates["status"] = "replied"
+                updates["replied_at"] = reply_msg["sent_at"]
+                if sent_msg:
+                    updates["sent_at"] = sent_msg["sent_at"]
+            elif sent_msg:
+                stats["sent"] += 1
+                if status != "sent":
+                    updates["status"] = "sent"
+                    updates["sent_at"] = sent_msg["sent_at"]
+            if updates:
+                await db.drafts.update_one({"id": d["id"], "user_id": user_id}, {"$set": updates})
+        await db.campaigns.update_one(
+            {"id": c["id"], "user_id": user_id},
+            {"$set": {"stats": stats, "stats_refreshed_at": datetime.now(timezone.utc).isoformat()}},
+        )
+
+
+@api_router.post("/campaigns/{campaign_id}/refresh-stats")
+async def refresh_campaign_stats(campaign_id: str, user=Depends(get_current_user)):
+    await _refresh_campaign_stats(user["id"], campaign_id)
+    c = await db.campaigns.find_one({"id": campaign_id, "user_id": user["id"]}, {"_id": 0})
+    return c
+
+
+@api_router.delete("/campaigns/{campaign_id}")
+async def delete_campaign(campaign_id: str, user=Depends(get_current_user)):
+    await db.drafts.delete_many({"campaign_id": campaign_id, "user_id": user["id"]})
+    await db.campaigns.delete_one({"id": campaign_id, "user_id": user["id"]})
+    return {"ok": True}
 
 
 app.include_router(api_router)

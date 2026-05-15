@@ -9,6 +9,9 @@ import Inbox from "./pages/Inbox";
 import Drafts from "./pages/Drafts";
 import Companies from "./pages/Companies";
 import Settings from "./pages/Settings";
+import Marketing from "./pages/Marketing";
+import MarketingNew from "./pages/MarketingNew";
+import MarketingDetail from "./pages/MarketingDetail";
 
 const Protected = ({ children }) => {
   const { user, loading } = useAuth();
@@ -29,6 +32,9 @@ function App() {
               <Route path="/" element={<Dashboard />} />
               <Route path="/inbox" element={<Inbox />} />
               <Route path="/drafts" element={<Drafts />} />
+              <Route path="/marketing" element={<Marketing />} />
+              <Route path="/marketing/new" element={<MarketingNew />} />
+              <Route path="/marketing/:id" element={<MarketingDetail />} />
               <Route path="/companies" element={<Companies />} />
               <Route path="/settings" element={<Settings />} />
             </Route>

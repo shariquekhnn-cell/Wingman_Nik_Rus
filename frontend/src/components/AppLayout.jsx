@@ -3,7 +3,7 @@ import { useState } from "react";
 import { useAuth } from "../context/AuthContext";
 import { api } from "../lib/api";
 import { toast } from "sonner";
-import { LayoutDashboard, Inbox, FileEdit, Building2, Settings, LogOut, Mail, Trash2, X } from "lucide-react";
+import { LayoutDashboard, Inbox, FileEdit, Building2, Settings, LogOut, Mail, Trash2, X, Megaphone } from "lucide-react";
 
 const NavItem = ({ to, icon: Icon, label, testid }) => (
   <NavLink
@@ -63,6 +63,7 @@ export default function AppLayout() {
           <NavItem to="/" icon={LayoutDashboard} label="Dashboard" testid="nav-dashboard" />
           <NavItem to="/inbox" icon={Inbox} label="Mailbox" testid="nav-inbox" />
           <NavItem to="/drafts" icon={FileEdit} label="Drafts" testid="nav-drafts" />
+          <NavItem to="/marketing" icon={Megaphone} label="Marketing" testid="nav-marketing" />
           <NavItem to="/companies" icon={Building2} label="Companies" testid="nav-companies" />
           <NavItem to="/settings" icon={Settings} label="Settings" testid="nav-settings" />
         </nav>
