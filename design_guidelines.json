@@ -1,0 +1,92 @@
+{
+  "theme": "Light",
+  "archetype": "4 (Swiss & High-Contrast)",
+  "design_philosophy": "Objective, strict hierarchy, function-first, and high-density precision. Uses crisp borders, high contrast, and zero fluff. Designed as a technical workspace rather than a lifestyle app. Employs the 'Control Room' dense grid.",
+  "colors": {
+    "background_primary": "#FFFFFF",
+    "background_secondary": "#F9FAFB",
+    "background_tertiary": "#F3F4F6",
+    "text_primary": "#0A0A0A",
+    "text_secondary": "#4B5563",
+    "text_tertiary": "#9CA3AF",
+    "accent_primary": "#002FA7",
+    "accent_primary_hover": "#001B66",
+    "accent_alert": "#E53935",
+    "accent_success": "#16A34A",
+    "border_color": "#E5E7EB"
+  },
+  "typography": {
+    "headings": {
+      "font_family": "Cabinet Grotesk, sans-serif",
+      "font_weight": "800",
+      "letter_spacing": "tracking-tight"
+    },
+    "body": {
+      "font_family": "IBM Plex Sans, sans-serif",
+      "font_weight": "400",
+      "letter_spacing": "tracking-normal"
+    },
+    "monospace": {
+      "font_family": "IBM Plex Mono, monospace"
+    },
+    "hierarchy": {
+      "h1": "text-4xl md:text-5xl font-black tracking-tighter text-text_primary",
+      "h2": "text-2xl md:text-3xl font-extrabold tracking-tight text-text_primary",
+      "h3": "text-xl md:text-2xl font-bold tracking-tight text-text_primary",
+      "body": "text-sm text-text_secondary leading-relaxed",
+      "label": "text-xs uppercase tracking-[0.2em] font-bold text-text_tertiary"
+    }
+  },
+  "spacing_and_layout": {
+    "container_padding": "p-6 md:p-8",
+    "grid_gap": "gap-4 md:gap-6",
+    "border_radius": "rounded-none",
+    "component_density": "high",
+    "shadows": "shadow-none",
+    "card_style": "border border-border_color bg-white rounded-none p-6"
+  },
+  "components": {
+    "buttons": "Flat, sharp edges (rounded-none). Primary is bg-accent_primary text-white hover:bg-accent_primary_hover transition-colors. No shadows. Must include data-testid.",
+    "tables": "Dense, crisp 1px borders on bottom of rows. Header is bg-background_secondary text-xs uppercase tracking-wide. Hover effect on rows bg-background_secondary/50.",
+    "inputs": "Square edges, 1px solid border-border_color. Focus ring is 2px solid accent_primary. bg-white text-text_primary.",
+    "dialogs": "Square edges, heavy backdrop blur (backdrop-blur-xl bg-black/40). Solid white container inside.",
+    "sidebar": "Collapsible left sidebar. Pure white background, 1px right border (border-border_color). F-pattern navigation logic with North Star metric at the top.",
+    "tabs": "Minimalist. No pill backgrounds. Underline style only. Active tab has a 2px bottom border of accent_primary."
+  },
+  "motion_and_interaction": {
+    "hover_states": "Hard background color shifts (no slow fades). Crisp visual feedback.",
+    "transitions": "Fast, 150ms ease-out for structural changes.",
+    "active_states": "translate-y-[1px] for buttons."
+  },
+  "icons": {
+    "library": "@phosphor-icons/react",
+    "style": "Regular or Bold weights, avoiding thin/duotone to maintain sharp contrast and technical feel."
+  },
+  "media": {
+    "images": [
+      {
+        "category": "login_background",
+        "url": "https://static.prod-images.emergentagent.com/jobs/3d4f6cb9-9944-4604-817a-0985f00e13f5/images/745ddb7c96739fccb43d01125a9685be72c1477136c1d0927e46e168a93a4678.png",
+        "description": "Abstract Swiss style geometric background for login split-screen right pane."
+      },
+      {
+        "category": "user_avatar_placeholder_1",
+        "url": "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzMjd8MHwxfHNlYXJjaHwyfHxwcm9mZXNzaW9uYWwlMjBtaW5pbWFsaXN0JTIwaGVhZHNob3QlMjBhdmF0YXJ8ZW58MHx8fHwxNzc4ODU3OTYyfDA&ixlib=rb-4.1.0&q=85",
+        "description": "Male avatar placeholder for top nav or settings."
+      },
+      {
+        "category": "user_avatar_placeholder_2",
+        "url": "https://images.unsplash.com/photo-1699899657680-421c2c2d5064?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzMjd8MHwxfHNlYXJjaHwxfHxwcm9mZXNzaW9uYWwlMjBtaW5pbWFsaXN0JTIwaGVhZHNob3QlMjBhdmF0YXJ8ZW58MHx8fHwxNzc4ODU3OTYyfDA&ixlib=rb-4.1.0&q=85",
+        "description": "Female avatar placeholder."
+      }
+    ]
+  },
+  "specific_page_guidelines": {
+    "login_page": "Split screen layout. Left pane: Form with heavy typography, clean inputs, IMAP setup fields. Right pane: 'login_background' image covering full height with a subtle black/10 scrim.",
+    "dashboard_home": "Grid B 'Control Room'. Top row: 3-4 KPI widgets (Total Emails, Drafts, Companies, Sync Status). Below: 2 columns - left (AI Writing Style metrics/Language Distribution), right (Recent Extractions). Must include 'Sync Mailbox' action prominently.",
+    "email_inbox": "Master-Detail view. Left pane: scrollable list of emails. Right pane: full email reading view. The right pane MUST include a sticky top header with 'Generate Draft' primary button, thread context, and language detection pill.",
+    "drafts_manager": "Data table view of generated drafts. Clicking a row opens a split view (Original Context vs Generated Draft) for proofreading before saving back to Yandex.",
+    "companies_directory": "Full width data table for auto-extracted companies. Must have a prominent 'Export to CSV' button in the top right of the table header. Includes company name, sender names, and extraction date."
+  },
+  "testing_attributes": "All interactive elements (buttons, inputs, rows, tabs) MUST use data-testid attributes (e.g., data-testid='generate-draft-button')."
+}
