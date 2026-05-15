@@ -10,6 +10,7 @@ export default function MarketingNew() {
   const nav = useNavigate();
   const [step, setStep] = useState(0);
   const [companies, setCompanies] = useState([]);
+  const [personal, setPersonal] = useState({ groups: [], total: 0 });
   const [audiences, setAudiences] = useState([]);
   const [expanded, setExpanded] = useState({});
   const [selected, setSelected] = useState({});  // email -> contact object
@@ -33,8 +34,8 @@ export default function MarketingNew() {
   const [preflight, setPreflight] = useState(null);
 
   useEffect(() => {
-    Promise.all([api.get("/companies"), api.get("/audiences")])
-      .then(([cs, as]) => { setCompanies(cs.data); setAudiences(as.data); })
+    Promise.all([api.get("/companies"), api.get("/audiences"), api.get("/personal-contacts")])
+      .then(([cs, as, pc]) => { setCompanies(cs.data); setAudiences(as.data); setPersonal(pc.data); })
       .catch(() => toast.error("Failed to load contacts"));
   }, []);
 
@@ -106,6 +107,17 @@ export default function MarketingNew() {
       }))
       .filter(c => c.company.toLowerCase().includes(ql) || c.contacts.length > 0);
   }, [companies, q]);
+
+  const filteredPersonal = useMemo(() => {
+    if (!q.trim()) return personal.groups || [];
+    const ql = q.toLowerCase();
+    return (personal.groups || [])
+      .map(g => ({
+        ...g,
+        contacts: g.contacts.filter(x => (x.name + " " + x.email).toLowerCase().includes(ql)),
+      }))
+      .filter(g => g.contacts.length > 0);
+  }, [personal, q]);
 
   const goNext = async () => {
     if (step === 0) {
@@ -184,7 +196,53 @@ export default function MarketingNew() {
             )}
 
             <div className="card-swiss !p-0">
-              {filteredCompanies.length === 0 ? (
+              {filteredPersonal.length > 0 && (
+                <div className="border-b-2 border-[--accent-primary] bg-[--bg-secondary]" data-testid="personal-contacts-group">
+                  {filteredPersonal.map(g => {
+                    const gid = `personal-${g.domain}`;
+                    const open = !!expanded[gid];
+                    const selCount = (g.contacts || []).filter(x => selected[x.email.toLowerCase()]).length;
+                    return (
+                      <div key={gid} className="border-b border-[--border-color] last:border-0">
+                        <button onClick={() => setExpanded(p => ({ ...p, [gid]: !p[gid] }))} className="w-full flex items-center justify-between gap-3 px-5 py-3 hover:bg-white">
+                          <div className="flex items-center gap-3 min-w-0">
+                            {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                            <div className="text-left min-w-0">
+                              <div className="text-sm font-semibold truncate flex items-center gap-2">
+                                Personal · {g.domain}
+                                <span className="pill !py-0 text-[10px]">PERSONAL</span>
+                              </div>
+                              <div className="text-xs text-[--text-tertiary] font-mono truncate">{g.contacts.length} contacts</div>
+                            </div>
+                          </div>
+                          {selCount > 0 && <span className="pill pill-blue !py-0 shrink-0">{selCount} selected</span>}
+                        </button>
+                        {open && (
+                          <div className="border-t border-[--border-color] bg-white">
+                            <div className="flex gap-3 px-5 py-2 text-xs">
+                              <button onClick={() => selectAllInCompany({ contacts: g.contacts, company: `Personal (${g.domain})`, domain: g.domain })} className="text-[--accent-primary] hover:underline">Select all</button>
+                              <button onClick={() => clearAllInCompany({ contacts: g.contacts })} className="text-[--text-secondary] hover:underline">Clear</button>
+                            </div>
+                            {g.contacts.map(x => {
+                              const k = x.email.toLowerCase();
+                              const isSel = !!selected[k];
+                              return (
+                                <label key={k} className="flex items-center gap-3 px-5 py-2 hover:bg-[--bg-secondary] cursor-pointer text-sm" data-testid={`personal-contact-${k}`}>
+                                  <input type="checkbox" checked={isSel} onChange={() => toggleContact(x, `Personal (${g.domain})`, g.domain)} />
+                                  <span className="font-medium">{x.name || "(no name)"}</span>
+                                  <span className="text-[--text-tertiary] font-mono text-xs">{x.email}</span>
+                                  <span className="ml-auto text-[10px] text-[--text-tertiary]">{x.count} msgs</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {filteredCompanies.length === 0 && filteredPersonal.length === 0 ? (
                 <div className="p-8 text-sm text-[--text-secondary] text-center">No companies. Sync your mailbox first or import a CSV.</div>
               ) : filteredCompanies.map(c => {
                 const open = !!expanded[c.id];

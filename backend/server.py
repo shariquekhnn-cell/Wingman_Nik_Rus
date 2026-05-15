@@ -1022,6 +1022,50 @@ async def stats(user=Depends(get_current_user)):
     }
 
 
+@api_router.get("/personal-contacts")
+async def personal_contacts(user=Depends(get_current_user)):
+    """Aggregate personal-domain contacts (gmail, yahoo, etc.) from synced emails."""
+    personal_domains = {"gmail.com", "yandex.com", "yandex.ru", "yahoo.com", "hotmail.com",
+                        "outlook.com", "icloud.com", "mail.ru", "proton.me", "protonmail.com",
+                        "aol.com", "live.com", "msn.com"}
+    user_yandex = (user.get("yandex_email") or "").lower()
+    pipeline = [
+        {"$match": {"user_id": user["id"]}},
+        {"$project": {
+            "_id": 0,
+            "other_addr": {"$cond": [{"$eq": ["$direction", "inbox"]}, "$from_addr", "$to_addr"]},
+            "other_name": {"$cond": [{"$eq": ["$direction", "inbox"]}, "$from_name", "$to_name"]},
+            "sent_at": 1,
+        }},
+        {"$match": {"other_addr": {"$ne": ""}}},
+        {"$sort": {"sent_at": -1}},
+    ]
+    seen = {}  # email -> {name, last_seen, count, domain}
+    async for row in db.emails.aggregate(pipeline):
+        addr = (row.get("other_addr") or "").lower()
+        if not addr or "@" not in addr or addr == user_yandex:
+            continue
+        domain = addr.split("@", 1)[1]
+        if domain not in personal_domains:
+            continue
+        cur = seen.get(addr)
+        nm = (row.get("other_name") or "").strip()
+        if not cur:
+            seen[addr] = {"email": addr, "name": nm, "domain": domain, "count": 1, "last_seen": row.get("sent_at", "")}
+        else:
+            cur["count"] += 1
+            if nm and len(nm) > len(cur["name"]):
+                cur["name"] = nm
+    contacts = sorted(seen.values(), key=lambda x: -x["count"])
+    # Group by domain for the UI
+    by_domain = {}
+    for c in contacts:
+        by_domain.setdefault(c["domain"], []).append(c)
+    groups = [{"domain": d, "contacts": cs, "count": len(cs)} for d, cs in by_domain.items()]
+    groups.sort(key=lambda g: -g["count"])
+    return {"groups": groups, "total": len(contacts)}
+
+
 # ---------- Audiences ----------
 @api_router.get("/audiences")
 async def list_audiences(user=Depends(get_current_user)):
