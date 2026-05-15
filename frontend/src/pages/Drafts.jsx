@@ -1,0 +1,132 @@
+import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { api } from "../lib/api";
+import { toast } from "sonner";
+import { Save, CloudUpload, Trash2, FileEdit } from "lucide-react";
+
+export default function Drafts() {
+  const [drafts, setDrafts] = useState([]);
+  const [selected, setSelected] = useState(null);
+  const [subject, setSubject] = useState("");
+  const [body, setBody] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [params] = useSearchParams();
+
+  const load = async () => {
+    const { data } = await api.get("/drafts");
+    setDrafts(data);
+    const focusId = params.get("focus");
+    const target = focusId ? data.find(d => d.id === focusId) : data[0];
+    if (target) pick(target);
+  };
+  useEffect(() => { load(); /* eslint-disable-next-line */ }, []);
+
+  const pick = (d) => { setSelected(d); setSubject(d.subject); setBody(d.body); };
+
+  const save = async () => {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      const { data } = await api.put(`/drafts/${selected.id}`, { subject, body });
+      setSelected(data);
+      setDrafts(drafts.map(d => d.id === data.id ? data : d));
+      toast.success("Draft updated");
+    } catch { toast.error("Failed"); } finally { setBusy(false); }
+  };
+
+  const saveToYandex = async () => {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      await api.put(`/drafts/${selected.id}`, { subject, body });
+      await api.post(`/drafts/${selected.id}/save-to-yandex`);
+      toast.success("Saved to Yandex Drafts");
+      await load();
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Failed");
+    } finally { setBusy(false); }
+  };
+
+  const remove = async () => {
+    if (!selected) return;
+    if (!window.confirm("Delete this draft?")) return;
+    await api.delete(`/drafts/${selected.id}`);
+    toast.success("Deleted");
+    setSelected(null); setSubject(""); setBody("");
+    load();
+  };
+
+  return (
+    <div className="h-screen flex flex-col" data-testid="drafts-page">
+      <div className="px-8 pt-8 pb-5 border-b border-[--border-color]">
+        <div className="label-cap">Generated</div>
+        <h1 className="font-display text-3xl md:text-4xl mt-2">Drafts</h1>
+        <p className="text-sm text-[--text-secondary] mt-2">Proofread before saving to your Yandex Drafts folder. We never send emails.</p>
+      </div>
+
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-5 min-h-0">
+        <div className="lg:col-span-2 border-r border-[--border-color] overflow-y-auto">
+          {drafts.length === 0 ? (
+            <div className="p-8 text-sm text-[--text-secondary]">No drafts yet. Generate one from the Mailbox.</div>
+          ) : drafts.map(d => (
+            <button
+              key={d.id}
+              data-testid={`draft-row-${d.id}`}
+              onClick={() => pick(d)}
+              className={`w-full text-left px-5 py-4 border-b border-[--border-color] hover:bg-[--bg-secondary] ${selected?.id === d.id ? 'bg-[--bg-secondary]' : ''}`}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-semibold truncate">To: {d.to_name || d.to_addr}</div>
+                  <div className="text-sm truncate mt-0.5">{d.subject}</div>
+                  <div className="text-xs text-[--text-tertiary] truncate mt-1">{d.body?.slice(0, 120)}</div>
+                </div>
+                <div className="flex flex-col items-end gap-1 shrink-0">
+                  <span className="pill pill-blue !py-0">{d.language}</span>
+                  {d.saved_to_yandex && <span className="pill pill-green !py-0">Saved</span>}
+                </div>
+              </div>
+            </button>
+          ))}
+        </div>
+
+        <div className="lg:col-span-3 overflow-y-auto">
+          {!selected ? (
+            <div className="p-8 text-sm text-[--text-secondary] flex items-center gap-2">
+              <FileEdit size={18} /> Select a draft to proofread.
+            </div>
+          ) : (
+            <div className="p-8">
+              <div className="card-swiss bg-[--bg-secondary] mb-6" data-testid="draft-context">
+                <div className="label-cap mb-2">Original context</div>
+                <div className="text-sm font-semibold">{selected.original_subject}</div>
+                <div className="text-xs text-[--text-secondary] mt-1">{selected.original_snippet}</div>
+              </div>
+
+              <div className="space-y-4">
+                <div>
+                  <label className="label-cap block mb-2">To</label>
+                  <input value={selected.to_addr} readOnly className="input-swiss bg-[--bg-secondary]" />
+                </div>
+                <div>
+                  <label className="label-cap block mb-2">Subject</label>
+                  <input data-testid="draft-subject-input" value={subject} onChange={(e) => setSubject(e.target.value)} className="input-swiss" />
+                </div>
+                <div>
+                  <label className="label-cap block mb-2">Body — language: {selected.language}</label>
+                  <textarea data-testid="draft-body-textarea" value={body} onChange={(e) => setBody(e.target.value)} rows={16} className="input-swiss font-mono text-sm leading-relaxed" />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-3 mt-6">
+                <button data-testid="save-draft-button" onClick={save} disabled={busy} className="btn-secondary inline-flex items-center gap-2"><Save size={14} /> Save edits</button>
+                <button data-testid="save-to-yandex-button" onClick={saveToYandex} disabled={busy} className="btn-primary inline-flex items-center gap-2"><CloudUpload size={14} /> Save to Yandex Drafts</button>
+                <button data-testid="delete-draft-button" onClick={remove} disabled={busy} className="btn-secondary inline-flex items-center gap-2 ml-auto !text-[--accent-alert]"><Trash2 size={14} /> Delete</button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
