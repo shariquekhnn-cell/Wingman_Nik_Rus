@@ -2,7 +2,7 @@ import { useEffect, useState, useMemo } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import { api } from "../lib/api";
 import { toast } from "sonner";
-import { RefreshCw, CloudUpload, Trash2, Save, Loader2, ArrowLeft, Reply, MailCheck, AlertTriangle, Mail } from "lucide-react";
+import { RefreshCw, CloudUpload, Trash2, Save, Loader2, ArrowLeft, Reply, MailCheck, AlertTriangle, Mail, Search } from "lucide-react";
 import { fmtLocal } from "../lib/dt";
 
 export default function MarketingDetail() {
