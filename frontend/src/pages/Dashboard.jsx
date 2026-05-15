@@ -31,13 +31,35 @@ export default function Dashboard() {
 
   const sync = async () => {
     setSyncing(true);
+    const beforeTotal = stats?.total_emails ?? 0;
     try {
-      const { data } = await api.post("/mailbox/sync");
+      const { data } = await api.post("/mailbox/sync", null, { timeout: 300000 });
       toast.success(`Synced ${data.inbox + data.outbox} emails → ${data.threads} threads, ${data.companies} companies`);
       await load();
     } catch (e) {
-      const detail = e.response?.data?.detail || e.message || "Sync failed";
-      toast.error("Sync failed", { description: String(detail).slice(0, 400), duration: 10000 });
+      const code = e.response?.status;
+      if (code === 502 || code === 504 || e.code === "ECONNABORTED") {
+        toast.message("Sync is taking longer than usual — waiting for it to finish…", { duration: 6000 });
+        let done = false;
+        for (let i = 0; i < 30 && !done; i++) {
+          await new Promise(r => setTimeout(r, 5000));
+          try {
+            const { data } = await api.get("/stats");
+            if ((data.total_emails ?? 0) > beforeTotal) {
+              setStats(data);
+              toast.success(`Sync complete · ${data.total_emails} emails · ${data.threads} threads`);
+              await load();
+              done = true;
+            }
+          } catch {}
+        }
+        if (!done) {
+          toast.error("Sync timed out", { description: "The server may still be processing. Refresh in a minute.", duration: 10000 });
+        }
+      } else {
+        const detail = e.response?.data?.detail || e.message || "Sync failed";
+        toast.error("Sync failed", { description: String(detail).slice(0, 400), duration: 10000 });
+      }
     } finally { setSyncing(false); }
   };
 
