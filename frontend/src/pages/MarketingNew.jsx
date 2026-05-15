@@ -108,6 +108,14 @@ export default function MarketingNew() {
       .filter(c => c.company.toLowerCase().includes(ql) || c.contacts.length > 0);
   }, [companies, q]);
 
+  const filteredAudiences = useMemo(() => {
+    if (!q.trim()) return audiences;
+    const ql = q.toLowerCase();
+    return audiences
+      .map(a => ({ ...a, contacts: (a.contacts || []).filter(x => ((x.name || "") + " " + (x.email || "")).toLowerCase().includes(ql)) }))
+      .filter(a => (a.name || "").toLowerCase().includes(ql) || a.contacts.length > 0);
+  }, [audiences, q]);
+
   const filteredPersonal = useMemo(() => {
     if (!q.trim()) return personal.groups || [];
     const ql = q.toLowerCase();
