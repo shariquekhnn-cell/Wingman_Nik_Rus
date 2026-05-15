@@ -1,0 +1,37 @@
+{
+  "summary": "Backend testing complete for refactored Yandex Mail dashboard. 28/28 pytest tests passed covering new single-step /api/auth/yandex-login (401/422), removed legacy /auth/register & /auth/login (404), JWT-protected endpoints (/auth/me, /threads, /stats, /style, /drafts, /reset), 404s for nonexistent threads/drafts, 400s for sync & save-to-yandex without yandex_password_enc, CSV export via query token, and /reset clearing all user data (with and without forget_credentials).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "/api/auth/me", "issue": "Returns 403 (not 401) when Authorization header is missing - this is FastAPI HTTPBearer default behavior. Spec asks for 401. Consider setting HTTPBearer(auto_error=False) and raising 401 manually for consistency."},
+      {"endpoint": "/api/auth/yandex-login", "issue": "When Yandex returns a non-auth IMAP error (network, SSL, server unavailable), endpoint returns 400 not 401. Test allowed either - confirm desired behavior."},
+      {"endpoint": "/api/companies/export.csv", "issue": "JWT in query string can leak to access logs/browser history. Consider short-lived signed download URLs."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/backend_test.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "server.py is 908 lines - exceeds 700-line threshold; split into modules (auth.py, imap_service.py, mailbox.py, drafts.py, style.py, companies.py, stats.py).",
+    "mailbox/sync does full delete + reinsert on every sync, destroying any client-side state and re-rolling email/thread UUIDs. Should upsert by (user_id, message_id) so thread_ids stay stable - critical because drafts reference thread_id and would become orphaned after resync.",
+    "/api/auth/me uses HTTPBearer default which raises 403 instead of 401 when header missing - inconsistent with rest of API.",
+    "Sync IMAP I/O via default thread-pool executor can starve other requests for large mailboxes (250 INBOX + 250 Sent). Use dedicated bounded ThreadPoolExecutor.",
+    "save_draft_to_yandex hardcodes 'Drafts' folder name; Yandex uses localized folder names for some accounts ('Черновики'). Should LIST folders and match \\Drafts special-use flag.",
+    "@app.on_event('shutdown') is deprecated in FastAPI; migrate to lifespan handler.",
+    "_generate_draft_text style profile may contain {'error': ...} when LLM JSON parse fails - this malformed style is then sent to drafts/generate. Use OpenAI response_format=json_object or enforce stricter parse + retry.",
+    "No rate-limit on /style/analyze or /drafts/generate (LLM-cost endpoints exposed per request).",
+    "JWT exp = 30 days, no refresh/revocation list; FERNET_KEY rotation not handled.",
+    "CSV export accepts JWT via query string - acceptable for browser download but should use short-lived signed URLs."
+  ],
+  "updated_files": ["/app/backend/tests/backend_test.py"],
+  "success_rate": {"backend": "100% (28/28)", "frontend": "not tested (backend only)"},
+  "test_credentials": "Yandex auth-fail uses synthetic fake_nonexistent_user_12345@yandex.com / wrong password. Protected-endpoint tests forge a JWT via PyJWT with JWT_SECRET from /app/backend/.env after inserting a user row directly into MongoDB (DB=test_database, collection=users).",
+  "seed_data_creation": "Each test session inserts one TEST_<uuid>@example.com user into mongo.users (cleaned up via fixture teardown). test_reset_with_forget_credentials creates a second transient TEST_FORGET_<uuid>@example.com user (also cleaned up). Seed data for reset test (1 email, 1 thread, 1 draft, 1 company) is wiped by the reset endpoint itself.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "All 28 backend tests pass. Auth model: single-step /api/auth/yandex-login validates against real Yandex IMAP. To test protected endpoints, insert user directly into mongo.users with fields {id (uuid), yandex_email, yandex_password_enc (null or fernet blob), created_at} then forge JWT HS256 with sub=<id>, exp=<future> using JWT_SECRET from /app/backend/.env. Live IMAP sync, drafts/generate with real thread, and save-to-yandex still cannot be tested without real Yandex credentials. Test file location unchanged: /app/backend/tests/backend_test.py.",
+  "rca of the issue": "N/A - no issues found in tested scope."
+}

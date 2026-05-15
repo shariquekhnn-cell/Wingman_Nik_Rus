@@ -23,15 +23,8 @@ export const AuthProvider = ({ children }) => {
     else setLoading(false);
   }, []);
 
-  const login = async (email, password) => {
-    const { data } = await api.post("/auth/login", { email, password });
-    localStorage.setItem("token", data.token);
-    setUser(data.user);
-    return data;
-  };
-
-  const register = async (email, password, name) => {
-    const { data } = await api.post("/auth/register", { email, password, name });
+  const yandexLogin = async (yandex_email, app_password) => {
+    const { data } = await api.post("/auth/yandex-login", { yandex_email, app_password });
     localStorage.setItem("token", data.token);
     setUser(data.user);
     return data;
@@ -43,7 +36,7 @@ export const AuthProvider = ({ children }) => {
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, refresh: loadMe }}>
+    <AuthContext.Provider value={{ user, loading, yandexLogin, logout, refresh: loadMe }}>
       {children}
     </AuthContext.Provider>
   );

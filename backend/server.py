@@ -21,7 +21,6 @@ from pathlib import Path
 from pydantic import BaseModel, Field, EmailStr
 from typing import List, Optional, Literal
 from datetime import datetime, timezone, timedelta
-import bcrypt
 import jwt
 from cryptography.fernet import Fernet
 from langdetect import detect, DetectorFactory
@@ -51,42 +50,32 @@ logger = logging.getLogger(__name__)
 
 
 # ---------- Models ----------
-class RegisterIn(BaseModel):
-    email: EmailStr
-    password: str
-    name: str
-
-class LoginIn(BaseModel):
-    email: EmailStr
-    password: str
-
-class UserOut(BaseModel):
-    id: str
-    email: str
-    name: str
-    imap_connected: bool = False
-    yandex_email: Optional[str] = None
-
-class ImapConnectIn(BaseModel):
+class YandexLoginIn(BaseModel):
     yandex_email: EmailStr
     app_password: str
 
+class UserOut(BaseModel):
+    id: str
+    yandex_email: str
+
 class GenerateDraftIn(BaseModel):
-    email_id: str
+    email_id: Optional[str] = None
+    thread_id: Optional[str] = None
     instructions: Optional[str] = None
+
+class RegenerateDraftIn(BaseModel):
+    instructions: Optional[str] = None
+    current_body: Optional[str] = None
 
 class DraftUpdateIn(BaseModel):
     subject: Optional[str] = None
     body: Optional[str] = None
 
+class ResetIn(BaseModel):
+    forget_credentials: bool = False
+
 
 # ---------- Auth helpers ----------
-def hash_password(pw: str) -> str:
-    return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
-
-def verify_password(pw: str, hashed: str) -> bool:
-    return bcrypt.checkpw(pw.encode(), hashed.encode())
-
 def make_token(user_id: str) -> str:
     payload = {"sub": user_id, "exp": datetime.now(timezone.utc) + timedelta(days=30)}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
@@ -104,47 +93,46 @@ async def get_current_user(creds: HTTPAuthorizationCredentials = Depends(securit
 
 
 # ---------- Auth Routes ----------
-@api_router.post("/auth/register")
-async def register(data: RegisterIn):
-    existing = await db.users.find_one({"email": data.email.lower()})
-    if existing:
-        raise HTTPException(status_code=400, detail="Email already registered")
-    user_id = str(uuid.uuid4())
-    user_doc = {
-        "id": user_id,
-        "email": data.email.lower(),
-        "name": data.name,
-        "password_hash": hash_password(data.password),
-        "imap_connected": False,
-        "yandex_email": None,
-        "yandex_password_enc": None,
-        "style_profile": None,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    await db.users.insert_one(user_doc)
-    return {"token": make_token(user_id), "user": UserOut(id=user_id, email=data.email.lower(), name=data.name).model_dump()}
+@api_router.post("/auth/yandex-login")
+async def yandex_login(data: YandexLoginIn):
+    """Single-step login: validate against Yandex IMAP. If valid, upsert user and return JWT."""
+    yandex_email = data.yandex_email.lower()
 
-@api_router.post("/auth/login")
-async def login(data: LoginIn):
-    user = await db.users.find_one({"email": data.email.lower()}, {"_id": 0})
-    if not user or not verify_password(data.password, user["password_hash"]):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    return {
-        "token": make_token(user["id"]),
-        "user": UserOut(
-            id=user["id"], email=user["email"], name=user["name"],
-            imap_connected=user.get("imap_connected", False),
-            yandex_email=user.get("yandex_email"),
-        ).model_dump(),
-    }
+    def _test():
+        imap = _connect_imap(yandex_email, data.app_password)
+        imap.logout()
+    try:
+        await asyncio.get_event_loop().run_in_executor(None, _test)
+    except Exception as e:
+        msg = str(e)
+        if "AUTHENTICATIONFAILED" in msg or "invalid credentials" in msg.lower():
+            raise HTTPException(status_code=401, detail="Invalid Yandex email or app password. Check your app password at id.yandex.com/security/app-passwords")
+        raise HTTPException(status_code=400, detail=f"Yandex login failed: {msg}")
+
+    enc = fernet.encrypt(data.app_password.encode()).decode()
+    existing = await db.users.find_one({"yandex_email": yandex_email}, {"_id": 0})
+    if existing:
+        user_id = existing["id"]
+        await db.users.update_one(
+            {"id": user_id},
+            {"$set": {"yandex_password_enc": enc, "last_login_at": datetime.now(timezone.utc).isoformat()}},
+        )
+    else:
+        user_id = str(uuid.uuid4())
+        await db.users.insert_one({
+            "id": user_id,
+            "yandex_email": yandex_email,
+            "yandex_password_enc": enc,
+            "style_profile": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "last_login_at": datetime.now(timezone.utc).isoformat(),
+        })
+    return {"token": make_token(user_id), "user": {"id": user_id, "yandex_email": yandex_email}}
+
 
 @api_router.get("/auth/me", response_model=UserOut)
 async def me(user=Depends(get_current_user)):
-    return UserOut(
-        id=user["id"], email=user["email"], name=user["name"],
-        imap_connected=user.get("imap_connected", False),
-        yandex_email=user.get("yandex_email"),
-    )
+    return UserOut(id=user["id"], yandex_email=user["yandex_email"])
 
 
 # ---------- IMAP helpers ----------
@@ -207,6 +195,21 @@ def _connect_imap(email_addr: str, password: str) -> imaplib.IMAP4_SSL:
     imap.login(email_addr, password)
     return imap
 
+def normalize_subject(s: str) -> str:
+    """Strip Re:, Fwd:, RE:, FW:, SV:, AW:, Ответ: etc. prefixes."""
+    s = (s or "").strip()
+    while True:
+        m = re.match(r"^(re|fwd?|fw|sv|aw|ответ|пере)\s*[:\-]\s*", s, re.IGNORECASE)
+        if not m:
+            break
+        s = s[m.end():]
+    return s.strip()
+
+
+def thread_key(normalized_subj: str, other_party_addr: str) -> str:
+    return f"{(normalized_subj or '').lower()}||{(other_party_addr or '').lower()}"
+
+
 def detect_language(text: str) -> str:
     try:
         return detect(text[:2000]) if text and text.strip() else "en"
@@ -255,8 +258,13 @@ def fetch_folder_emails(imap: imaplib.IMAP4_SSL, folder: str, limit: int) -> lis
                 except Exception:
                     sent_at = datetime.now(timezone.utc).isoformat()
                 body = _get_body(msg)
+                message_id = msg.get("Message-ID", "") or msg.get("Message-Id", "") or str(uid)
+                in_reply_to = msg.get("In-Reply-To", "") or ""
+                references = msg.get("References", "") or ""
                 results.append({
-                    "message_id": msg.get("Message-ID", str(uid)),
+                    "message_id": message_id.strip(),
+                    "in_reply_to": in_reply_to.strip(),
+                    "references": references.strip(),
                     "subject": subject,
                     "from_name": from_name,
                     "from_addr": from_addr.lower() if from_addr else "",
@@ -276,14 +284,23 @@ def fetch_folder_emails(imap: imaplib.IMAP4_SSL, folder: str, limit: int) -> lis
     return results
 
 
-def save_draft_to_yandex(imap: imaplib.IMAP4_SSL, from_addr: str, to_addr: str, subject: str, body: str) -> bool:
+def save_draft_to_yandex(imap: imaplib.IMAP4_SSL, from_addr: str, from_name: str,
+                          to_addr: str, to_name: str, subject: str, body: str,
+                          in_reply_to: str = "", references: str = "") -> bool:
+    """Save a draft to Yandex Drafts folder with proper UTF-8 / RFC 2047 encoding and threading headers."""
     try:
+        from email.utils import formataddr, make_msgid, formatdate
         msg = EmailMessage()
-        msg["From"] = from_addr
-        msg["To"] = to_addr
-        msg["Subject"] = subject
-        msg["Date"] = email_lib.utils.formatdate(localtime=True)
-        msg.set_content(body)
+        msg["From"] = formataddr((str(from_name or ""), str(from_addr)))
+        msg["To"] = formataddr((str(to_name or ""), str(to_addr)))
+        msg["Subject"] = subject or ""
+        msg["Date"] = formatdate(localtime=True)
+        msg["Message-ID"] = make_msgid(domain="yandex.com")
+        if in_reply_to:
+            msg["In-Reply-To"] = in_reply_to
+        if references:
+            msg["References"] = references
+        msg.set_content(body or "", subtype="plain", charset="utf-8")
         # Yandex drafts folder is "Drafts"
         imap.append("Drafts", "\\Draft", imaplib.Time2Internaldate(datetime.now()), msg.as_bytes())
         return True
@@ -292,38 +309,37 @@ def save_draft_to_yandex(imap: imaplib.IMAP4_SSL, from_addr: str, to_addr: str, 
         return False
 
 
-# ---------- IMAP routes ----------
-@api_router.post("/imap/connect")
-async def imap_connect(data: ImapConnectIn, user=Depends(get_current_user)):
-    def _test():
-        imap = _connect_imap(data.yandex_email, data.app_password)
-        imap.logout()
-    try:
-        await asyncio.get_event_loop().run_in_executor(None, _test)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"IMAP login failed: {e}")
-    enc = fernet.encrypt(data.app_password.encode()).decode()
-    await db.users.update_one(
-        {"id": user["id"]},
-        {"$set": {"yandex_email": data.yandex_email.lower(), "yandex_password_enc": enc, "imap_connected": True}},
-    )
-    return {"ok": True, "yandex_email": data.yandex_email.lower()}
-
-
+# ---------- IMAP routes (legacy connect kept for compat, no-op since yandex-login handles it) ----------
 @api_router.post("/imap/disconnect")
 async def imap_disconnect(user=Depends(get_current_user)):
+    """Removes Yandex credentials. User must sign in again."""
     await db.users.update_one(
         {"id": user["id"]},
-        {"$set": {"yandex_email": None, "yandex_password_enc": None, "imap_connected": False}},
+        {"$set": {"yandex_password_enc": None}},
     )
     return {"ok": True}
+
+
+@api_router.post("/reset")
+async def reset_data(data: ResetIn, user=Depends(get_current_user)):
+    """Wipe all synced data for the current user. Optionally forget credentials."""
+    uid = user["id"]
+    await db.emails.delete_many({"user_id": uid})
+    await db.threads.delete_many({"user_id": uid})
+    await db.drafts.delete_many({"user_id": uid})
+    await db.companies.delete_many({"user_id": uid})
+    update = {"style_profile": None, "last_synced_at": None}
+    if data.forget_credentials:
+        update["yandex_password_enc"] = None
+    await db.users.update_one({"id": uid}, {"$set": update})
+    return {"ok": True, "logout_required": data.forget_credentials}
 
 
 # ---------- Mailbox Sync ----------
 @api_router.post("/mailbox/sync")
 async def mailbox_sync(user=Depends(get_current_user)):
-    if not user.get("imap_connected"):
-        raise HTTPException(status_code=400, detail="IMAP not connected")
+    if not user.get("yandex_password_enc"):
+        raise HTTPException(status_code=400, detail="Yandex not connected. Sign in again.")
     yandex_email = user["yandex_email"]
     password = fernet.decrypt(user["yandex_password_enc"].encode()).decode()
 
@@ -345,14 +361,18 @@ async def mailbox_sync(user=Depends(get_current_user)):
     # Clear and insert
     await db.emails.delete_many({"user_id": user["id"]})
     await db.companies.delete_many({"user_id": user["id"]})
+    await db.threads.delete_many({"user_id": user["id"]})
 
     companies_map = {}
     docs = []
+    threads_map = {}  # key -> thread dict
+
     for e in inbox + sent:
         e_id = str(uuid.uuid4())
         direction = "inbox" if e["folder"] == "INBOX" else "outbox"
-        docs.append({**e, "id": e_id, "user_id": user["id"], "direction": direction})
-        # company extraction from "other side" (inbox: from_addr; outbox: to_addr)
+        e_doc = {**e, "id": e_id, "user_id": user["id"], "direction": direction}
+        docs.append(e_doc)
+        # company extraction from "other side"
         other_addr = e["from_addr"] if direction == "inbox" else e["to_addr"]
         other_name = e["from_name"] if direction == "inbox" else e["to_name"]
         c = extract_company_from_email(other_addr, other_name)
@@ -373,8 +393,59 @@ async def mailbox_sync(user=Depends(get_current_user)):
             if e["sent_at"] > companies_map[key]["last_seen"]:
                 companies_map[key]["last_seen"] = e["sent_at"]
 
+        # Thread grouping by (normalized subject, other_party)
+        nsubj = normalize_subject(e.get("subject", ""))
+        tkey = thread_key(nsubj, other_addr)
+        if tkey not in threads_map:
+            threads_map[tkey] = {
+                "id": str(uuid.uuid4()),
+                "user_id": user["id"],
+                "subject": nsubj or "(no subject)",
+                "other_party_addr": other_addr,
+                "other_party_name": other_name,
+                "messages": [],
+                "last_at": e["sent_at"],
+                "language": e.get("language", "en"),
+                "has_inbound": False,
+                "has_outbound": False,
+            }
+        t = threads_map[tkey]
+        t["messages"].append({
+            "email_id": e_id,
+            "direction": direction,
+            "from_name": e["from_name"], "from_addr": e["from_addr"],
+            "to_name": e["to_name"], "to_addr": e["to_addr"],
+            "subject": e.get("subject", ""),
+            "body": e.get("body", ""),
+            "snippet": e.get("snippet", ""),
+            "sent_at": e["sent_at"],
+            "language": e.get("language", "en"),
+            "message_id": e.get("message_id", ""),
+            "in_reply_to": e.get("in_reply_to", ""),
+            "references": e.get("references", ""),
+        })
+        if direction == "inbox": t["has_inbound"] = True
+        else: t["has_outbound"] = True
+        if e["sent_at"] > t["last_at"]:
+            t["last_at"] = e["sent_at"]
+            t["language"] = e.get("language", t["language"])
+        # update other_party with most recent non-empty name
+        if not t["other_party_name"] and other_name:
+            t["other_party_name"] = other_name
+
     if docs:
         await db.emails.insert_many(docs)
+
+    # Finalize and store threads
+    thread_docs = []
+    for t in threads_map.values():
+        t["messages"].sort(key=lambda m: m["sent_at"])
+        t["message_count"] = len(t["messages"])
+        t["last_snippet"] = t["messages"][-1]["snippet"]
+        t["last_direction"] = t["messages"][-1]["direction"]
+        thread_docs.append(t)
+    if thread_docs:
+        await db.threads.insert_many(thread_docs)
 
     company_docs = []
     for c in companies_map.values():
@@ -394,7 +465,44 @@ async def mailbox_sync(user=Depends(get_current_user)):
         {"id": user["id"]},
         {"$set": {"last_synced_at": datetime.now(timezone.utc).isoformat()}},
     )
-    return {"inbox": len(inbox), "outbox": len(sent), "companies": len(company_docs)}
+    return {
+        "inbox": len(inbox),
+        "outbox": len(sent),
+        "companies": len(company_docs),
+        "threads": len(thread_docs),
+    }
+
+
+# ---------- Threads ----------
+@api_router.get("/threads")
+async def list_threads(direction: Optional[str] = None, q: Optional[str] = None, limit: int = 300, user=Depends(get_current_user)):
+    query = {"user_id": user["id"]}
+    if direction == "inbox":
+        query["has_inbound"] = True
+    elif direction == "outbox":
+        query["has_outbound"] = True
+    if q:
+        query["$or"] = [
+            {"subject": {"$regex": re.escape(q), "$options": "i"}},
+            {"other_party_addr": {"$regex": re.escape(q), "$options": "i"}},
+            {"other_party_name": {"$regex": re.escape(q), "$options": "i"}},
+            {"last_snippet": {"$regex": re.escape(q), "$options": "i"}},
+        ]
+    cursor = db.threads.find(
+        query,
+        {"_id": 0, "messages.body": 0},
+    ).sort("last_at", -1).limit(limit)
+    rows = await cursor.to_list(limit)
+    for r in rows:
+        r["messages"] = r.get("messages", [])
+    return rows
+
+@api_router.get("/threads/{thread_id}")
+async def get_thread(thread_id: str, user=Depends(get_current_user)):
+    t = await db.threads.find_one({"id": thread_id, "user_id": user["id"]}, {"_id": 0})
+    if not t:
+        raise HTTPException(status_code=404, detail="Thread not found")
+    return t
 
 
 # ---------- Email routes ----------
@@ -426,10 +534,14 @@ async def analyze_writing_style(user_id: str) -> dict:
     sent = await db.emails.find(
         {"user_id": user_id, "direction": "outbox"},
         {"_id": 0, "body": 1, "subject": 1, "language": 1}
-    ).limit(40).to_list(40)
+    ).sort("sent_at", -1).limit(60).to_list(60)
     if not sent:
         return {"summary": "No sent emails available to learn from.", "samples": 0, "languages": []}
-    samples = "\n\n---\n\n".join([f"Subject: {e.get('subject','')}\n\n{e.get('body','')[:1500]}" for e in sent[:20]])
+    # truncate each body to fit context window comfortably
+    samples = "\n\n---\n\n".join([
+        f"Subject: {e.get('subject','')}\n\n{(e.get('body','') or '')[:900]}"
+        for e in sent
+    ])
     languages = list({e.get("language", "en") for e in sent})
     chat = LlmChat(
         api_key=EMERGENT_LLM_KEY,
@@ -446,21 +558,22 @@ async def analyze_writing_style(user_id: str) -> dict:
 - punctuation_quirks (list)
 - common_phrases (list of 5)
 - languages_used (list)
-Return ONLY valid JSON.
+Return ONLY valid JSON, no markdown fences.
 
-EMAILS:
-{samples[:18000]}
+EMAILS ({len(sent)} samples):
+{samples[:60000]}
 """
+    profile = None
     try:
         resp = await chat.send_message(UserMessage(text=prompt))
         import json as _json
-        text = resp.strip()
+        text = (resp or "").strip()
         if text.startswith("```"):
             text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.MULTILINE).strip()
         profile = _json.loads(text)
     except Exception as e:
         logger.error(f"style parse fail: {e}")
-        profile = {"tone": "neutral", "raw": str(resp) if 'resp' in locals() else "", "error": str(e)}
+        profile = {"tone": "neutral", "error": str(e)}
     profile["samples"] = len(sent)
     profile["languages"] = languages
     await db.users.update_one({"id": user_id}, {"$set": {"style_profile": profile}})
@@ -477,70 +590,190 @@ async def get_style(user=Depends(get_current_user)):
 
 
 # ---------- Drafts ----------
-@api_router.post("/drafts/generate")
-async def generate_draft(data: GenerateDraftIn, user=Depends(get_current_user)):
-    e = await db.emails.find_one({"id": data.email_id, "user_id": user["id"]}, {"_id": 0})
-    if not e:
-        raise HTTPException(status_code=404, detail="Email not found")
+async def _build_draft_context(user_id: str, thread: dict) -> dict:
+    """Build the 3-level context: full current thread + recent person threads + recent domain threads."""
+    other_addr = (thread.get("other_party_addr") or "").lower()
+    domain = other_addr.split("@")[-1] if "@" in other_addr else ""
+    other_person_threads = []
+    domain_threads = []
+    if other_addr:
+        cursor = db.threads.find(
+            {"user_id": user_id, "other_party_addr": other_addr, "id": {"$ne": thread["id"]}},
+            {"_id": 0, "subject": 1, "last_snippet": 1, "last_at": 1, "message_count": 1, "other_party_name": 1},
+        ).sort("last_at", -1).limit(3)
+        other_person_threads = await cursor.to_list(3)
+    if domain:
+        cursor = db.threads.find(
+            {
+                "user_id": user_id,
+                "id": {"$ne": thread["id"]},
+                "$and": [
+                    {"other_party_addr": {"$regex": f"@{re.escape(domain)}$"}},
+                    {"other_party_addr": {"$ne": other_addr}},
+                ],
+            },
+            {"_id": 0, "subject": 1, "last_snippet": 1, "last_at": 1, "other_party_addr": 1, "other_party_name": 1, "message_count": 1},
+        ).sort("last_at", -1).limit(5)
+        domain_threads = await cursor.to_list(5)
+    return {"person_threads": other_person_threads, "domain_threads": domain_threads, "domain": domain}
 
+
+async def _generate_draft_text(user, thread: dict, instructions: Optional[str], current_body: Optional[str] = None) -> tuple:
+    """Returns (body, language, reply_subject, latest_inbound_message)."""
     u = await db.users.find_one({"id": user["id"]}, {"_id": 0})
     style = u.get("style_profile")
     if not style:
         style = await analyze_writing_style(user["id"])
 
-    lang = e.get("language", "en")
-    chat = LlmChat(
-        api_key=EMERGENT_LLM_KEY,
-        session_id=f"draft-{data.email_id}-{uuid.uuid4()}",
-        system_message=(
-            "You are an email-drafting assistant. You MUST reply in the SAME language as the incoming email. "
-            "Match the user's writing style precisely. Output ONLY the email reply body in plain text, "
-            "no subject line, no preamble, no markdown."
-        ),
-    ).with_model("openai", "gpt-5.2")
+    messages = thread.get("messages", [])
+    # Find the latest inbound message to reply to (or last message if no inbound)
+    inbound_msgs = [m for m in messages if m.get("direction") == "inbox"]
+    target = inbound_msgs[-1] if inbound_msgs else messages[-1] if messages else None
+    if not target:
+        raise HTTPException(status_code=400, detail="Thread is empty")
+    lang = target.get("language") or thread.get("language") or "en"
+
+    # Build conversation transcript
+    transcript_lines = []
+    for m in messages[-12:]:  # cap at last 12 messages
+        who = "YOU" if m.get("direction") == "outbox" else (m.get("from_name") or m.get("from_addr") or "OTHER")
+        when = m.get("sent_at", "")[:19]
+        body_trunc = (m.get("body") or "")[:1500]
+        transcript_lines.append(f"[{when}] {who}:\n{body_trunc}")
+    transcript = "\n\n---\n\n".join(transcript_lines)
+
+    # Build cross-context
+    ctx = await _build_draft_context(user["id"], thread)
+
+    def _fmt_threads(threads_list, header):
+        if not threads_list:
+            return ""
+        lines = [header]
+        for t in threads_list:
+            other = t.get("other_party_name") or t.get("other_party_addr") or ""
+            lines.append(f"- [{t.get('last_at','')[:10]}] Subject: \"{t.get('subject','')}\" — with {other} — {t.get('message_count','?')} msgs — snippet: {(t.get('last_snippet','') or '')[:160]}")
+        return "\n".join(lines)
+
+    person_ctx = _fmt_threads(ctx["person_threads"], f"OTHER RECENT THREADS WITH THIS SAME PERSON ({thread.get('other_party_addr','')}):")
+    domain_ctx = _fmt_threads(ctx["domain_threads"], f"OTHER RECENT THREADS WITH PEOPLE FROM THE SAME COMPANY (@{ctx['domain']}):")
 
     import json as _json
     style_json = _json.dumps(style, ensure_ascii=False)[:4000]
+
+    if current_body:
+        action_block = f"""You previously drafted the reply below. The user wants you to REVISE it according to their feedback.
+
+PREVIOUS DRAFT:
+{current_body[:6000]}
+
+USER FEEDBACK / INSTRUCTIONS FOR THE REVISION:
+{instructions or "Improve it. Make it more aligned with the user's style."}"""
+    else:
+        action_block = f"""Write a NEW reply to the latest inbound message in this thread.
+
+ADDITIONAL INSTRUCTIONS FROM USER (optional):
+{instructions or "(none)"}"""
+
     prompt = f"""USER WRITING STYLE PROFILE:
 {style_json}
 
-INCOMING EMAIL (language: {lang}):
-From: {e.get('from_name','')} <{e.get('from_addr','')}>
-Subject: {e.get('subject','')}
+CURRENT THREAD (chronological, oldest first):
+Subject: {thread.get('subject','')}
+With: {thread.get('other_party_name') or ''} <{thread.get('other_party_addr','')}>
 
-{e.get('body','')[:8000]}
+{transcript}
 
-ADDITIONAL INSTRUCTIONS FROM USER (optional):
-{data.instructions or "(none)"}
+{person_ctx}
 
-Now write a reply email body in the same language ({lang}) using the user's style profile. Do NOT include subject line. Plain text only."""
+{domain_ctx}
+
+{action_block}
+
+Now produce the reply email body in the same language as the latest inbound message (detected: {lang}). Use the user's writing style. Output ONLY the email body in plain text (no subject line, no markdown, no preamble, no quoting of the original message). Be contextually aware of the entire thread and other context above."""
+
+    chat = LlmChat(
+        api_key=EMERGENT_LLM_KEY,
+        session_id=f"draft-{thread['id']}-{uuid.uuid4()}",
+        system_message=(
+            "You are an expert email-drafting assistant. You MUST reply in the SAME language as the most recent inbound email. "
+            "Match the user's writing style precisely (tone, formality, greeting, sign-off, common phrases). "
+            "Output ONLY the email reply body in plain text. No subject line. No markdown. No quoted original. No preamble."
+        ),
+    ).with_model("openai", "gpt-5.2")
+
     try:
-        reply_body = await chat.send_message(UserMessage(text=prompt))
+        body = await chat.send_message(UserMessage(text=prompt))
     except Exception as ex:
         raise HTTPException(status_code=500, detail=f"LLM failed: {ex}")
 
-    reply_subject = e.get("subject", "")
+    reply_subject = target.get("subject") or thread.get("subject") or ""
     if reply_subject and not re.match(r"^re:\s*", reply_subject, re.IGNORECASE):
         reply_subject = "Re: " + reply_subject
+
+    return body.strip(), lang, reply_subject, target
+
+
+@api_router.post("/drafts/generate")
+async def generate_draft(data: GenerateDraftIn, user=Depends(get_current_user)):
+    thread = None
+    if data.thread_id:
+        thread = await db.threads.find_one({"id": data.thread_id, "user_id": user["id"]}, {"_id": 0})
+    elif data.email_id:
+        # legacy: find thread containing this email
+        thread = await db.threads.find_one(
+            {"user_id": user["id"], "messages.email_id": data.email_id},
+            {"_id": 0},
+        )
+    if not thread:
+        raise HTTPException(status_code=404, detail="Thread or email not found")
+
+    body, lang, reply_subject, target = await _generate_draft_text(user, thread, data.instructions, None)
 
     draft_id = str(uuid.uuid4())
     draft = {
         "id": draft_id,
         "user_id": user["id"],
-        "email_id": data.email_id,
-        "to_addr": e.get("from_addr", ""),
-        "to_name": e.get("from_name", ""),
+        "thread_id": thread["id"],
+        "email_id": target.get("email_id", ""),
+        "in_reply_to_message_id": target.get("message_id", ""),
+        "references": (target.get("references") or "") + (" " + target.get("message_id", "") if target.get("message_id") else ""),
+        "to_addr": thread.get("other_party_addr", ""),
+        "to_name": thread.get("other_party_name", ""),
         "subject": reply_subject,
-        "body": reply_body,
+        "body": body,
         "language": lang,
         "saved_to_yandex": False,
-        "original_subject": e.get("subject", ""),
-        "original_snippet": e.get("snippet", ""),
+        "original_subject": target.get("subject", ""),
+        "original_snippet": target.get("snippet", ""),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     await db.drafts.insert_one(draft)
     draft.pop("_id", None)
     return draft
+
+
+@api_router.post("/drafts/{draft_id}/regenerate")
+async def regenerate_draft(draft_id: str, data: RegenerateDraftIn, user=Depends(get_current_user)):
+    d = await db.drafts.find_one({"id": draft_id, "user_id": user["id"]}, {"_id": 0})
+    if not d:
+        raise HTTPException(status_code=404, detail="Not found")
+    thread = await db.threads.find_one({"id": d.get("thread_id"), "user_id": user["id"]}, {"_id": 0})
+    if not thread:
+        raise HTTPException(status_code=404, detail="Thread not found")
+
+    body, lang, reply_subject, target = await _generate_draft_text(
+        user, thread, data.instructions, data.current_body or d.get("body")
+    )
+    await db.drafts.update_one(
+        {"id": draft_id, "user_id": user["id"]},
+        {"$set": {
+            "body": body,
+            "language": lang,
+            "saved_to_yandex": False,
+            "regenerated_at": datetime.now(timezone.utc).isoformat(),
+        }},
+    )
+    return await db.drafts.find_one({"id": draft_id, "user_id": user["id"]}, {"_id": 0})
 
 
 @api_router.get("/drafts")
@@ -573,14 +806,21 @@ async def save_draft(draft_id: str, user=Depends(get_current_user)):
     d = await db.drafts.find_one({"id": draft_id, "user_id": user["id"]}, {"_id": 0})
     if not d:
         raise HTTPException(status_code=404, detail="Not found")
-    if not user.get("imap_connected"):
-        raise HTTPException(status_code=400, detail="IMAP not connected")
+    if not user.get("yandex_password_enc"):
+        raise HTTPException(status_code=400, detail="Yandex not connected. Sign in again.")
     password = fernet.decrypt(user["yandex_password_enc"].encode()).decode()
 
     def _save():
         imap = _connect_imap(user["yandex_email"], password)
         try:
-            ok = save_draft_to_yandex(imap, user["yandex_email"], d["to_addr"], d["subject"], d["body"])
+            ok = save_draft_to_yandex(
+                imap,
+                from_addr=user["yandex_email"], from_name="",
+                to_addr=d["to_addr"], to_name=d.get("to_name", ""),
+                subject=d["subject"], body=d["body"],
+                in_reply_to=d.get("in_reply_to_message_id", ""),
+                references=d.get("references", ""),
+            )
         finally:
             try: imap.logout()
             except Exception: pass
@@ -628,6 +868,7 @@ async def stats(user=Depends(get_current_user)):
     total_emails = await db.emails.count_documents({"user_id": uid})
     inbox = await db.emails.count_documents({"user_id": uid, "direction": "inbox"})
     outbox = await db.emails.count_documents({"user_id": uid, "direction": "outbox"})
+    threads = await db.threads.count_documents({"user_id": uid})
     drafts = await db.drafts.count_documents({"user_id": uid})
     companies = await db.companies.count_documents({"user_id": uid})
     # language distribution
@@ -644,6 +885,7 @@ async def stats(user=Depends(get_current_user)):
         "total_emails": total_emails,
         "inbox": inbox,
         "outbox": outbox,
+        "threads": threads,
         "drafts": drafts,
         "companies": companies,
         "languages": langs,

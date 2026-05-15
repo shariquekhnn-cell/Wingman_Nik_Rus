@@ -2,26 +2,30 @@ import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api } from "../lib/api";
 import { toast } from "sonner";
-import { Save, CloudUpload, Trash2, FileEdit } from "lucide-react";
+import { Save, CloudUpload, Trash2, FileEdit, RefreshCw, Loader2 } from "lucide-react";
+import { fmtLocal } from "../lib/dt";
 
 export default function Drafts() {
   const [drafts, setDrafts] = useState([]);
   const [selected, setSelected] = useState(null);
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
+  const [instructions, setInstructions] = useState("");
   const [busy, setBusy] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
   const [params] = useSearchParams();
 
   const load = async () => {
     const { data } = await api.get("/drafts");
     setDrafts(data);
     const focusId = params.get("focus");
-    const target = focusId ? data.find(d => d.id === focusId) : data[0];
+    const target = focusId ? data.find(d => d.id === focusId) : null;
     if (target) pick(target);
+    else if (data[0] && !selected) pick(data[0]);
   };
   useEffect(() => { load(); /* eslint-disable-next-line */ }, []);
 
-  const pick = (d) => { setSelected(d); setSubject(d.subject); setBody(d.body); };
+  const pick = (d) => { setSelected(d); setSubject(d.subject || ""); setBody(d.body || ""); setInstructions(""); };
 
   const save = async () => {
     if (!selected) return;
@@ -34,13 +38,29 @@ export default function Drafts() {
     } catch { toast.error("Failed"); } finally { setBusy(false); }
   };
 
+  const regenerate = async () => {
+    if (!selected) return;
+    setRegenerating(true);
+    try {
+      const { data } = await api.post(`/drafts/${selected.id}/regenerate`, { instructions: instructions || undefined, current_body: body });
+      setSelected(data);
+      setSubject(data.subject || "");
+      setBody(data.body || "");
+      setInstructions("");
+      setDrafts(drafts.map(d => d.id === data.id ? data : d));
+      toast.success("Draft regenerated");
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Failed to regenerate");
+    } finally { setRegenerating(false); }
+  };
+
   const saveToYandex = async () => {
     if (!selected) return;
     setBusy(true);
     try {
       await api.put(`/drafts/${selected.id}`, { subject, body });
       await api.post(`/drafts/${selected.id}/save-to-yandex`);
-      toast.success("Saved to Yandex Drafts");
+      toast.success("Saved to Yandex Drafts folder");
       await load();
     } catch (e) {
       toast.error(e.response?.data?.detail || "Failed");
@@ -59,15 +79,15 @@ export default function Drafts() {
   return (
     <div className="h-screen flex flex-col" data-testid="drafts-page">
       <div className="px-8 pt-8 pb-5 border-b border-[--border-color]">
-        <div className="label-cap">Generated</div>
+        <div className="label-cap">Generated · Editable</div>
         <h1 className="font-display text-3xl md:text-4xl mt-2">Drafts</h1>
-        <p className="text-sm text-[--text-secondary] mt-2">Proofread before saving to your Yandex Drafts folder. We never send emails.</p>
+        <p className="text-sm text-[--text-secondary] mt-2">Proofread, edit, regenerate. Push to your Yandex Drafts folder when ready. <strong>We never send</strong> — you do that from Yandex.</p>
       </div>
 
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-5 min-h-0">
         <div className="lg:col-span-2 border-r border-[--border-color] overflow-y-auto">
           {drafts.length === 0 ? (
-            <div className="p-8 text-sm text-[--text-secondary]">No drafts yet. Generate one from the Mailbox.</div>
+            <div className="p-8 text-sm text-[--text-secondary]">No drafts yet. Open a thread in Mailbox and click "Generate draft".</div>
           ) : drafts.map(d => (
             <button
               key={d.id}
@@ -101,12 +121,13 @@ export default function Drafts() {
                 <div className="label-cap mb-2">Original context</div>
                 <div className="text-sm font-semibold">{selected.original_subject}</div>
                 <div className="text-xs text-[--text-secondary] mt-1">{selected.original_snippet}</div>
+                <div className="text-[10px] text-[--text-tertiary] mt-2 font-mono">Generated {fmtLocal(selected.created_at)}</div>
               </div>
 
               <div className="space-y-4">
                 <div>
                   <label className="label-cap block mb-2">To</label>
-                  <input value={selected.to_addr} readOnly className="input-swiss bg-[--bg-secondary]" />
+                  <input value={`${selected.to_name || ''} <${selected.to_addr}>`} readOnly className="input-swiss bg-[--bg-secondary]" />
                 </div>
                 <div>
                   <label className="label-cap block mb-2">Subject</label>
@@ -114,11 +135,18 @@ export default function Drafts() {
                 </div>
                 <div>
                   <label className="label-cap block mb-2">Body — language: {selected.language}</label>
-                  <textarea data-testid="draft-body-textarea" value={body} onChange={(e) => setBody(e.target.value)} rows={16} className="input-swiss font-mono text-sm leading-relaxed" />
+                  <textarea data-testid="draft-body-textarea" value={body} onChange={(e) => setBody(e.target.value)} rows={14} className="input-swiss font-mono text-sm leading-relaxed" />
+                </div>
+                <div>
+                  <label className="label-cap block mb-2">Tell AI what to change (optional)</label>
+                  <input data-testid="regen-instructions-input" value={instructions} onChange={(e) => setInstructions(e.target.value)} placeholder='e.g. "make it shorter", "more formal", "add a question about pricing", "in Russian"' className="input-swiss" />
                 </div>
               </div>
 
               <div className="flex flex-wrap gap-3 mt-6">
+                <button data-testid="regenerate-draft-button" onClick={regenerate} disabled={regenerating || busy} className="btn-secondary inline-flex items-center gap-2">
+                  {regenerating ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} {regenerating ? "Regenerating…" : "Regenerate"}
+                </button>
                 <button data-testid="save-draft-button" onClick={save} disabled={busy} className="btn-secondary inline-flex items-center gap-2"><Save size={14} /> Save edits</button>
                 <button data-testid="save-to-yandex-button" onClick={saveToYandex} disabled={busy} className="btn-primary inline-flex items-center gap-2"><CloudUpload size={14} /> Save to Yandex Drafts</button>
                 <button data-testid="delete-draft-button" onClick={remove} disabled={busy} className="btn-secondary inline-flex items-center gap-2 ml-auto !text-[--accent-alert]"><Trash2 size={14} /> Delete</button>

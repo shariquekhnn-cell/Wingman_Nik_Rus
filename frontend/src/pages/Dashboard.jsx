@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
-import { useAuth } from "../context/AuthContext";
 import { toast } from "sonner";
-import { RefreshCw, AlertCircle, Sparkles, ArrowRight } from "lucide-react";
+import { RefreshCw, Sparkles, ArrowRight } from "lucide-react";
 import { useNavigate } from "react-router-dom";
+import { fmtLocal } from "../lib/dt";
 
 const KPI = ({ label, value, hint, testid }) => (
   <div className="card-swiss" data-testid={testid}>
@@ -14,7 +14,6 @@ const KPI = ({ label, value, hint, testid }) => (
 );
 
 export default function Dashboard() {
-  const { user, refresh } = useAuth();
   const nav = useNavigate();
   const [stats, setStats] = useState(null);
   const [style, setStyle] = useState(null);
@@ -31,24 +30,26 @@ export default function Dashboard() {
   useEffect(() => { load(); }, []);
 
   const sync = async () => {
-    if (!user?.imap_connected) { toast.error("Connect Yandex first in Settings"); return; }
     setSyncing(true);
     try {
       const { data } = await api.post("/mailbox/sync");
-      toast.success(`Synced ${data.inbox + data.outbox} emails, ${data.companies} companies`);
+      toast.success(`Synced ${data.inbox + data.outbox} emails → ${data.threads} threads, ${data.companies} companies`);
       await load();
-      await refresh();
     } catch (e) {
       toast.error(e.response?.data?.detail || "Sync failed");
     } finally { setSyncing(false); }
   };
 
   const analyzeStyle = async () => {
+    if (!stats?.outbox) {
+      toast.error("Sync your mailbox first — no sent emails to learn from yet.");
+      return;
+    }
     setAnalyzing(true);
     try {
       const { data } = await api.post("/style/analyze");
       setStyle(data);
-      toast.success("Writing style analyzed");
+      toast.success(`Style analyzed from ${data.samples} sent emails`);
     } catch (e) {
       toast.error(e.response?.data?.detail || "Failed");
     } finally { setAnalyzing(false); }
@@ -56,7 +57,7 @@ export default function Dashboard() {
 
   return (
     <div className="p-8 max-w-[1400px] mx-auto" data-testid="dashboard-page">
-      <div className="flex items-end justify-between mb-8">
+      <div className="flex items-end justify-between mb-8 flex-wrap gap-4">
         <div>
           <div className="label-cap">Control room</div>
           <h1 className="font-display text-4xl md:text-5xl mt-2">Dashboard</h1>
@@ -71,25 +72,25 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {!user?.imap_connected && (
-        <div className="border border-[--accent-alert] bg-red-50 p-4 mb-6 flex items-start gap-3" data-testid="imap-warning">
-          <AlertCircle size={18} className="text-[--accent-alert] shrink-0 mt-0.5" />
-          <div className="flex-1">
-            <div className="font-semibold text-sm">Yandex mailbox not connected</div>
-            <div className="text-xs text-[--text-secondary] mt-1">Connect your Yandex email with an App Password to start parsing.</div>
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4 mb-6">
+        <KPI testid="kpi-total" label="Total emails" value={stats?.total_emails ?? 0} hint={stats?.last_synced_at ? `Synced ${fmtLocal(stats.last_synced_at)}` : "Never synced"} />
+        <KPI testid="kpi-threads" label="Threads" value={stats?.threads ?? 0} />
+        <KPI testid="kpi-inbox" label="Inbox" value={stats?.inbox ?? 0} />
+        <KPI testid="kpi-outbox" label="Outbox" value={stats?.outbox ?? 0} />
+        <KPI testid="kpi-drafts" label="Drafts" value={stats?.drafts ?? 0} hint={`${stats?.companies ?? 0} companies`} />
+      </div>
+
+      {!stats?.total_emails && (
+        <div className="card-swiss bg-[--bg-secondary] mb-6 flex items-center justify-between gap-4" data-testid="welcome-banner">
+          <div>
+            <div className="label-cap">Getting started</div>
+            <p className="text-sm mt-2 max-w-xl">Click <strong>Sync mailbox</strong> to fetch your last 250 inbox + 250 sent emails from Yandex. Then click <strong>Analyze style</strong> so the AI can learn how you write.</p>
           </div>
-          <button data-testid="go-settings-button" onClick={() => nav("/settings")} className="btn-primary inline-flex items-center gap-2">
-            Settings <ArrowRight size={14} />
+          <button onClick={sync} disabled={syncing} className="btn-primary inline-flex items-center gap-2 shrink-0">
+            <RefreshCw size={14} className={syncing ? "animate-spin" : ""} /> Sync now <ArrowRight size={14} />
           </button>
         </div>
       )}
-
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-        <KPI testid="kpi-total" label="Total emails" value={stats?.total_emails ?? 0} hint={stats?.last_synced_at ? `Synced ${new Date(stats.last_synced_at).toLocaleString()}` : "Never synced"} />
-        <KPI testid="kpi-inbox" label="Inbox" value={stats?.inbox ?? 0} />
-        <KPI testid="kpi-outbox" label="Outbox" value={stats?.outbox ?? 0} />
-        <KPI testid="kpi-drafts" label="Drafts" value={stats?.drafts ?? 0} hint={`${stats?.companies ?? 0} companies tracked`} />
-      </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="card-swiss" data-testid="writing-style-card">
@@ -114,7 +115,7 @@ export default function Dashboard() {
               {Array.isArray(style.languages_used) && <Row label="Languages" value={style.languages_used.join(", ")} />}
               {Array.isArray(style.common_phrases) && style.common_phrases.length > 0 && (
                 <div>
-                  <div className="label-cap mb-2">Common phrases</div>
+                  <div className="label-cap mb-2 mt-3">Common phrases</div>
                   <div className="flex flex-wrap gap-2">
                     {style.common_phrases.slice(0, 8).map((p, i) => <span key={i} className="pill">{String(p)}</span>)}
                   </div>

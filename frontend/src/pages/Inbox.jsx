@@ -1,27 +1,30 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { toast } from "sonner";
-import { Search, Sparkles, Loader2 } from "lucide-react";
+import { Search, Sparkles, Loader2, ChevronDown, ChevronRight, ArrowRight } from "lucide-react";
 import { useNavigate } from "react-router-dom";
+import { fmtLocal, fmtLocalDate } from "../lib/dt";
 
 export default function Inbox() {
   const nav = useNavigate();
-  const [emails, setEmails] = useState([]);
+  const [threads, setThreads] = useState([]);
   const [tab, setTab] = useState("inbox");
   const [q, setQ] = useState("");
   const [selected, setSelected] = useState(null);
   const [full, setFull] = useState(null);
   const [loading, setLoading] = useState(true);
   const [drafting, setDrafting] = useState(false);
+  const [expandedMsg, setExpandedMsg] = useState({});
 
   const load = async () => {
     setLoading(true);
     try {
-      const { data } = await api.get("/emails", { params: { direction: tab, q: q || undefined } });
-      setEmails(data);
-      if (data.length && !selected) setSelected(data[0]);
+      const { data } = await api.get("/threads", { params: { direction: tab, q: q || undefined } });
+      setThreads(data);
+      if (data.length) setSelected(prev => prev && data.find(d => d.id === prev.id) ? prev : data[0]);
+      else setSelected(null);
     } catch (e) {
-      toast.error("Failed to load emails");
+      toast.error("Failed to load threads");
     } finally { setLoading(false); }
   };
 
@@ -29,14 +32,19 @@ export default function Inbox() {
 
   useEffect(() => {
     if (!selected) { setFull(null); return; }
-    api.get(`/emails/${selected.id}`).then(r => setFull(r.data)).catch(() => setFull(null));
+    api.get(`/threads/${selected.id}`).then(r => {
+      setFull(r.data);
+      // expand latest message by default
+      const msgs = r.data.messages || [];
+      if (msgs.length) setExpandedMsg({ [msgs.length - 1]: true });
+    }).catch(() => setFull(null));
   }, [selected]);
 
   const generateDraft = async () => {
     if (!selected) return;
     setDrafting(true);
     try {
-      const { data } = await api.post("/drafts/generate", { email_id: selected.id });
+      const { data } = await api.post("/drafts/generate", { thread_id: selected.id });
       toast.success("Draft generated");
       nav(`/drafts?focus=${data.id}`);
     } catch (e) {
@@ -47,9 +55,9 @@ export default function Inbox() {
   return (
     <div className="h-screen flex flex-col" data-testid="inbox-page">
       <div className="px-8 pt-8 pb-4 border-b border-[--border-color]">
-        <div className="flex items-end justify-between">
+        <div className="flex items-end justify-between flex-wrap gap-4">
           <div>
-            <div className="label-cap">Mailbox</div>
+            <div className="label-cap">Mailbox · Threads</div>
             <h1 className="font-display text-3xl md:text-4xl mt-2">{tab === "inbox" ? "Inbox" : "Outbox"}</h1>
           </div>
           <div className="flex gap-6 border-b border-[--border-color]">
@@ -67,24 +75,27 @@ export default function Inbox() {
         <div className="lg:col-span-2 border-r border-[--border-color] overflow-y-auto">
           {loading ? (
             <div className="p-8 text-sm text-[--text-secondary]">Loading…</div>
-          ) : emails.length === 0 ? (
-            <div className="p-8 text-sm text-[--text-secondary]">No emails. Sync your mailbox from the Dashboard.</div>
-          ) : emails.map((e) => (
+          ) : threads.length === 0 ? (
+            <div className="p-8 text-sm text-[--text-secondary]">No threads. Sync your mailbox from the Dashboard.</div>
+          ) : threads.map((t) => (
             <button
-              key={e.id}
-              data-testid={`email-row-${e.id}`}
-              onClick={() => setSelected(e)}
-              className={`w-full text-left px-5 py-4 border-b border-[--border-color] hover:bg-[--bg-secondary] ${selected?.id === e.id ? 'bg-[--bg-secondary]' : ''}`}
+              key={t.id}
+              data-testid={`thread-row-${t.id}`}
+              onClick={() => setSelected(t)}
+              className={`w-full text-left px-5 py-4 border-b border-[--border-color] hover:bg-[--bg-secondary] ${selected?.id === t.id ? 'bg-[--bg-secondary]' : ''}`}
             >
               <div className="flex justify-between items-start gap-3">
                 <div className="min-w-0 flex-1">
-                  <div className="text-sm font-semibold truncate">{tab === "inbox" ? (e.from_name || e.from_addr) : (e.to_name || e.to_addr)}</div>
-                  <div className="text-sm text-[--text-primary] truncate mt-0.5">{e.subject || "(no subject)"}</div>
-                  <div className="text-xs text-[--text-tertiary] truncate mt-1">{e.snippet}</div>
+                  <div className="flex items-center gap-2">
+                    <div className="text-sm font-semibold truncate">{t.other_party_name || t.other_party_addr}</div>
+                    {t.message_count > 1 && <span className="pill !py-0 shrink-0">{t.message_count}</span>}
+                  </div>
+                  <div className="text-sm text-[--text-primary] truncate mt-0.5">{t.subject}</div>
+                  <div className="text-xs text-[--text-tertiary] truncate mt-1">{t.last_snippet}</div>
                 </div>
                 <div className="flex flex-col items-end gap-1 shrink-0">
-                  <span className="text-[10px] text-[--text-tertiary] font-mono">{new Date(e.sent_at).toLocaleDateString()}</span>
-                  <span className="pill pill-blue !py-0">{e.language}</span>
+                  <span className="text-[10px] text-[--text-tertiary] font-mono">{fmtLocalDate(t.last_at)}</span>
+                  <span className="pill pill-blue !py-0">{t.language}</span>
                 </div>
               </div>
             </button>
@@ -93,7 +104,7 @@ export default function Inbox() {
 
         <div className="lg:col-span-3 overflow-y-auto">
           {!full ? (
-            <div className="p-8 text-sm text-[--text-secondary]">Select an email to view.</div>
+            <div className="p-8 text-sm text-[--text-secondary]">Select a thread to view.</div>
           ) : (
             <div>
               <div className="sticky top-0 bg-white border-b border-[--border-color] px-8 py-5 z-10">
@@ -101,27 +112,52 @@ export default function Inbox() {
                   <div className="min-w-0">
                     <h2 className="font-display text-2xl leading-tight">{full.subject || "(no subject)"}</h2>
                     <div className="text-xs text-[--text-secondary] mt-2 font-mono">
-                      {tab === "inbox" ? "From" : "To"}: {full.from_name || full.to_name} &lt;{full.from_addr || full.to_addr}&gt; · {new Date(full.sent_at).toLocaleString()}
+                      With: {full.other_party_name || full.other_party_addr} · {full.message_count} message{full.message_count !== 1 ? "s" : ""}
                     </div>
                   </div>
                   <button
                     data-testid="generate-draft-button"
                     onClick={generateDraft}
-                    disabled={drafting || tab === "outbox"}
-                    title={tab === "outbox" ? "Open an inbox email to draft a reply" : ""}
+                    disabled={drafting || !full.has_inbound}
+                    title={!full.has_inbound ? "Thread has no inbound message to reply to" : ""}
                     className="btn-primary inline-flex items-center gap-2 shrink-0"
                   >
                     {drafting ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
                     {drafting ? "Drafting…" : "Generate draft"}
+                    {!drafting && <ArrowRight size={14} />}
                   </button>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex gap-2 flex-wrap">
                   <span className="pill pill-blue">{full.language}</span>
-                  <span className="pill">{full.direction}</span>
+                  {full.has_inbound && <span className="pill">Inbound</span>}
+                  {full.has_outbound && <span className="pill">Outbound</span>}
                 </div>
               </div>
-              <div className="p-8">
-                <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-[--text-primary]">{full.body}</pre>
+              <div className="p-6 space-y-3">
+                {(full.messages || []).map((m, i) => {
+                  const open = !!expandedMsg[i];
+                  const isOutbound = m.direction === "outbox";
+                  return (
+                    <div key={i} className={`border border-[--border-color] ${isOutbound ? 'bg-[--bg-secondary]' : 'bg-white'}`} data-testid={`thread-message-${i}`}>
+                      <button onClick={() => setExpandedMsg(p => ({ ...p, [i]: !p[i] }))} className="w-full flex items-center justify-between gap-3 px-4 py-3 text-left">
+                        <div className="flex items-center gap-3 min-w-0">
+                          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                          <span className={`pill !py-0 ${isOutbound ? 'pill-blue' : ''}`}>{isOutbound ? 'YOU' : (m.from_name || m.from_addr || 'OTHER')}</span>
+                          <span className="text-xs text-[--text-tertiary] font-mono truncate">{fmtLocal(m.sent_at)}</span>
+                        </div>
+                        <span className="text-xs text-[--text-tertiary] font-mono shrink-0 hidden md:inline">{m.language}</span>
+                      </button>
+                      {open && (
+                        <div className="px-4 pb-4 border-t border-[--border-color]">
+                          <div className="text-xs text-[--text-secondary] font-mono mb-3 mt-3">
+                            {isOutbound ? `To: ${m.to_name || ''} <${m.to_addr}>` : `From: ${m.from_name || ''} <${m.from_addr}>`}
+                          </div>
+                          <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-[--text-primary]">{m.body}</pre>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
