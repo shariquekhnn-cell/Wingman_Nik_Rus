@@ -284,10 +284,43 @@ def fetch_folder_emails(imap: imaplib.IMAP4_SSL, folder: str, limit: int) -> lis
     return results
 
 
+def _find_drafts_folder(imap: imaplib.IMAP4_SSL) -> str:
+    """Return the actual Drafts folder name. Yandex localizes it ('Drafts' or 'Черновики')."""
+    try:
+        typ, data = imap.list()
+        if typ != "OK" or not data:
+            return "Drafts"
+        candidates = []
+        for raw in data:
+            if not raw:
+                continue
+            line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+            # Prefer entries with \Drafts special-use flag
+            if "\\Drafts" in line:
+                # Parse folder name (last quoted token, or last token)
+                m = re.search(r'"([^"]+)"\s*$', line)
+                if m:
+                    candidates.insert(0, m.group(1))
+                    continue
+                parts = line.split()
+                if parts:
+                    candidates.insert(0, parts[-1].strip('"'))
+        for c in candidates:
+            return c
+        # Fallback: try common names
+        for name in ("Drafts", "Черновики", "INBOX/Drafts", "[Gmail]/Drafts"):
+            typ, _ = imap.select(f'"{name}"', readonly=True)
+            if typ == "OK":
+                return name
+    except Exception as e:
+        logger.warning(f"_find_drafts_folder error: {e}")
+    return "Drafts"
+
+
 def save_draft_to_yandex(imap: imaplib.IMAP4_SSL, from_addr: str, from_name: str,
                           to_addr: str, to_name: str, subject: str, body: str,
-                          in_reply_to: str = "", references: str = "") -> bool:
-    """Save a draft to Yandex Drafts folder with proper UTF-8 / RFC 2047 encoding and threading headers."""
+                          in_reply_to: str = "", references: str = "") -> tuple:
+    """Save a draft to Yandex Drafts folder. Returns (ok: bool, error: str)."""
     try:
         from email.utils import formataddr, make_msgid, formatdate
         msg = EmailMessage()
@@ -301,12 +334,21 @@ def save_draft_to_yandex(imap: imaplib.IMAP4_SSL, from_addr: str, from_name: str
         if references:
             msg["References"] = references
         msg.set_content(body or "", subtype="plain", charset="utf-8")
-        # Yandex drafts folder is "Drafts"
-        imap.append("Drafts", "\\Draft", imaplib.Time2Internaldate(datetime.now()), msg.as_bytes())
-        return True
+
+        folder = _find_drafts_folder(imap)
+        # Yandex sometimes wants no quotes; try both
+        for folder_arg in (f'"{folder}"', folder):
+            try:
+                result = imap.append(folder_arg, "\\Draft", imaplib.Time2Internaldate(datetime.now()), msg.as_bytes())
+                if result and result[0] == "OK":
+                    return True, ""
+            except Exception as e:
+                last_err = str(e)
+                continue
+        return False, f"APPEND to {folder} failed: {last_err if 'last_err' in dir() else 'unknown'}"
     except Exception as e:
         logger.error(f"save_draft_to_yandex failed: {e}")
-        return False
+        return False, str(e)
 
 
 # ---------- IMAP routes (legacy connect kept for compat, no-op since yandex-login handles it) ----------
@@ -854,7 +896,7 @@ async def save_draft(draft_id: str, user=Depends(get_current_user)):
     def _save():
         imap = _connect_imap(user["yandex_email"], password)
         try:
-            ok = save_draft_to_yandex(
+            ok, err = save_draft_to_yandex(
                 imap,
                 from_addr=user["yandex_email"], from_name=user.get("display_name") or "",
                 to_addr=d["to_addr"], to_name=d.get("to_name", ""),
@@ -865,11 +907,11 @@ async def save_draft(draft_id: str, user=Depends(get_current_user)):
         finally:
             try: imap.logout()
             except Exception: pass
-        return ok
+        return ok, err
 
-    ok = await asyncio.get_event_loop().run_in_executor(None, _save)
+    ok, err = await asyncio.get_event_loop().run_in_executor(None, _save)
     if not ok:
-        raise HTTPException(status_code=500, detail="Could not save draft to Yandex")
+        raise HTTPException(status_code=500, detail=f"Could not save draft to Yandex: {err}")
     await db.drafts.update_one({"id": draft_id, "user_id": user["id"]}, {"$set": {"saved_to_yandex": True, "saved_at": datetime.now(timezone.utc).isoformat()}})
     return {"ok": True}
 
@@ -895,9 +937,11 @@ async def export_companies_csv(token: str, user_id: Optional[str] = None):
         contacts_str = "; ".join([f"{x.get('name','')} <{x.get('email','')}>" for x in c.get("contacts", [])])
         writer.writerow([c.get("company",""), c.get("domain",""), c.get("email_count",0), c.get("last_seen",""), contacts_str])
     buf.seek(0)
+    # Prepend UTF-8 BOM so Excel/Yandex Disk auto-detect encoding correctly
+    csv_bytes = b"\xef\xbb\xbf" + buf.getvalue().encode("utf-8")
     return StreamingResponse(
-        iter([buf.getvalue()]),
-        media_type="text/csv",
+        iter([csv_bytes]),
+        media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": "attachment; filename=companies.csv"},
     )
 
