@@ -3,52 +3,60 @@
 ## Original Problem Statement
 Build a complete dashboard that:
 1. Parses entire Yandex mailbox (inbox + outbox)
-2. Understands mail context and learns user's writing style
-3. Generates draft replies on demand
+2. Understands mail context, learns user's writing style
+3. Generates draft replies
 4. Stores companies extracted from emails (CSV downloadable)
-5. Never sends — only writes drafts for proofreading, after full mailbox + style analysis
-6. Drafts in the same language as the incoming mail / ongoing conversation
-7. Button for every action on the dashboard
+5. Never sends — only writes drafts for proofreading
+6. Drafts in the same language as incoming mail / ongoing conversation
+7. Button for every action
 
-## User Choices (locked-in)
-- **Mail provider access**: Yandex IMAP/SMTP with App Password
-- **LLM**: OpenAI GPT-5.2 via Emergent Universal LLM Key
-- **Sync scope**: last 250 inbox + 250 sent = 500 emails
-- **Auth model**: Multi-user JWT (email + password)
-- **Draft destination**: saved back to Yandex "Drafts" folder via IMAP APPEND
+## User Choices
+- IMAP/SMTP with Yandex App Password
+- GPT-5.2 via Emergent Universal LLM Key
+- 250 inbox + 250 sent (then grouped into threads)
+- **Single-step Yandex login** (no register/account page)
+- Save drafts to Yandex "Drafts" folder via IMAP APPEND
+- Thread grouping with 3-level AI context (current thread + same person + same company/domain)
+- Style learning from 60 sent emails
+- Regenerate button with user feedback
+- Reset-all-data button (optional credential wipe)
+- Local-first: README + step-by-step Windows/Mac setup, no Docker
 
 ## Architecture
-- **Backend**: FastAPI + MongoDB (motor), JWT auth, bcrypt passwords, Fernet-encrypted IMAP creds, `imaplib` for Yandex IMAP, `emergentintegrations.LlmChat` for GPT-5.2, `langdetect` for language pre-detection.
-- **Frontend**: React 19 + React Router 7 + Tailwind (Swiss/High-Contrast design), shadcn primitives, sonner toasts, lucide icons. Routes: `/login`, `/register`, `/`, `/inbox`, `/drafts`, `/companies`, `/settings`.
+- **Backend**: FastAPI + MongoDB (motor) + JWT session token + Fernet-encrypted Yandex password + `imaplib` for Yandex IMAP + `langdetect` + `emergentintegrations.LlmChat` (GPT-5.2)
+- **Frontend**: React 19 + React Router 7 + Tailwind (Swiss design) + sonner + lucide
 
-## What's Been Implemented — 2026-02
-- ✅ Auth: register/login/me with JWT, bcrypt hashing
-- ✅ IMAP connect/disconnect with encrypted password storage
-- ✅ `POST /api/mailbox/sync` — parses INBOX + Sent (last 500), language detection, company extraction by domain
-- ✅ `POST /api/style/analyze` — GPT-5.2 produces JSON style profile (tone, formality, greeting/signoff, common phrases, etc.)
-- ✅ `POST /api/drafts/generate` — generates reply in same language using user's learned style
-- ✅ Draft CRUD: list, get, update, delete
-- ✅ `POST /api/drafts/{id}/save-to-yandex` — IMAP APPEND to Drafts folder with `\Draft` flag
-- ✅ Companies: list + CSV export (`/api/companies/export.csv?token=…`)
-- ✅ Stats endpoint with language distribution
-- ✅ Frontend: Swiss-design dashboard with KPIs, master-detail inbox, draft proofreading view, companies table, settings/IMAP card
-- ✅ 26/26 backend tests passing
+## What's Implemented (current state)
+- ✅ `POST /api/auth/yandex-login` — single-step IMAP auth, upserts user, returns JWT
+- ✅ `GET /api/auth/me`
+- ✅ `POST /api/reset` (with optional credential wipe)
+- ✅ `POST /api/mailbox/sync` — 250+250, with thread grouping by (normalized subject + other party)
+- ✅ `GET /api/threads`, `GET /api/threads/{id}` — thread list & detail (chronological messages)
+- ✅ `POST /api/style/analyze` — 60-sample style learning via GPT-5.2
+- ✅ `POST /api/drafts/generate` — full thread context + recent person threads + recent company-domain threads
+- ✅ `POST /api/drafts/{id}/regenerate` — accepts user feedback + current body, replaces draft
+- ✅ `PUT /api/drafts/{id}` — manual edits
+- ✅ `POST /api/drafts/{id}/save-to-yandex` — UTF-8 / RFC 2047 headers, In-Reply-To, References, Date with localtime, Message-ID
+- ✅ `GET /api/companies` + CSV export (JWT-in-query)
+- ✅ `GET /api/stats` (includes thread count)
+- ✅ Frontend: Login (Yandex-only), Dashboard with KPIs + welcome banner, Mailbox (threads list + master-detail with collapsible messages), Drafts (proofread + regenerate + save-to-yandex), Companies (search + CSV), Settings (signed-in status + sign out), Sidebar with Reset modal + logout
+- ✅ Local times across UI (browser-local via `Date.toLocaleString`)
+- ✅ README.md — full Windows + Mac beginner step-by-step
+- ✅ 28/28 backend tests passing (iteration 2)
 
-## Prioritized Backlog
+## Backlog (deferred)
 ### P1
-- Incremental sync (UPSERT by message_id instead of delete+reinsert)
-- Localized Drafts folder detection (use `\Drafts` flag via LIST)
-- Pagination & virtualised email list for very large mailboxes
+- Incremental upsert on sync (by Message-ID) instead of delete+reinsert — preserves thread IDs across syncs
+- Localized Drafts folder detection (Yandex sometimes uses "Черновики") via LIST + special-use flag
+- Rate-limit /style/analyze and /drafts/generate
 
 ### P2
-- Modularise `server.py` into `auth.py`, `mailbox.py`, `drafts.py`, `companies.py`
-- Rate-limit LLM endpoints; cache style profile age
-- Migrate to FastAPI `lifespan` handler
-- Short-lived signed URL for CSV export instead of JWT-in-query
-- Refresh-token / token revocation
-- Send emails (currently disabled by design — keep as toggle?)
-- Folder picker (Archive, custom labels)
+- Split server.py into modules (auth, mailbox, drafts, threads, style, companies)
+- Short-lived signed URL for CSV export
+- HTTPBearer(auto_error=False) so missing token returns 401 (not 403)
+- Migrate to FastAPI lifespan handler
+- Encrypted-at-rest body of emails
+- Multi-account support (already in DB schema via per-user threading)
 
 ## Next Action Items
-- User connects their real Yandex account (Settings → Yandex App Password) and runs first sync
-- Tune style-analysis prompt based on user feedback after first drafts
+- User to follow README to set up locally, generate Yandex App Password, sign in, sync, analyze style, generate first draft, push to Yandex Drafts.
