@@ -77,12 +77,41 @@ export default function Drafts() {
     load();
   };
 
+  const removeOne = async (id, e) => {
+    e.stopPropagation();
+    if (!window.confirm("Delete this draft?")) return;
+    await api.delete(`/drafts/${id}`);
+    toast.success("Deleted");
+    if (selected?.id === id) { setSelected(null); setSubject(""); setBody(""); }
+    load();
+  };
+
+  const clearAll = async () => {
+    if (!drafts.length) return;
+    if (!window.confirm(`Delete ALL ${drafts.length} drafts? This cannot be undone.`)) return;
+    try {
+      const { data } = await api.delete("/drafts");
+      toast.success(`Deleted ${data.deleted} drafts`);
+      setSelected(null); setSubject(""); setBody("");
+      load();
+    } catch { toast.error("Failed to clear"); }
+  };
+
   return (
     <div className="h-screen flex flex-col" data-testid="drafts-page">
       <div className="px-8 pt-8 pb-5 border-b border-[--border-color]">
-        <div className="label-cap">Generated · Editable</div>
-        <h1 className="font-display text-3xl md:text-4xl mt-2">Drafts</h1>
-        <p className="text-sm text-[--text-secondary] mt-2">Proofread, edit, regenerate. Push to your Yandex Drafts folder when ready. <strong>We never send</strong> — you do that from Yandex.</p>
+        <div className="flex items-end justify-between gap-4 flex-wrap">
+          <div>
+            <div className="label-cap">Generated · Editable</div>
+            <h1 className="font-display text-3xl md:text-4xl mt-2">Drafts</h1>
+            <p className="text-sm text-[--text-secondary] mt-2">Proofread, edit, regenerate. Push to your Yandex Drafts folder when ready. <strong>We never send</strong> — you do that from Yandex.</p>
+          </div>
+          {drafts.length > 0 && (
+            <button data-testid="clear-all-drafts-button" onClick={clearAll} className="btn-secondary inline-flex items-center gap-2 !text-[--accent-alert] !border-[--accent-alert] hover:!bg-red-50">
+              <Trash2 size={14} /> Clear all {drafts.length} drafts
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-5 min-h-0">
@@ -90,24 +119,25 @@ export default function Drafts() {
           {drafts.length === 0 ? (
             <div className="p-8 text-sm text-[--text-secondary]">No drafts yet. Open a thread in Mailbox and click "Generate draft".</div>
           ) : drafts.map(d => (
-            <button
+            <div
               key={d.id}
               data-testid={`draft-row-${d.id}`}
               onClick={() => pick(d)}
-              className={`w-full text-left px-5 py-4 border-b border-[--border-color] hover:bg-[--bg-secondary] ${selected?.id === d.id ? 'bg-[--bg-secondary]' : ''}`}
+              className={`group w-full text-left px-5 py-4 border-b border-[--border-color] hover:bg-[--bg-secondary] cursor-pointer flex items-start justify-between gap-3 ${selected?.id === d.id ? 'bg-[--bg-secondary]' : ''}`}
             >
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-semibold truncate">To: {d.to_name || d.to_addr}</div>
-                  <div className="text-sm truncate mt-0.5">{d.subject}</div>
-                  <div className="text-xs text-[--text-tertiary] truncate mt-1">{d.body?.slice(0, 120)}</div>
-                </div>
-                <div className="flex flex-col items-end gap-1 shrink-0">
-                  <span className="pill pill-blue !py-0">{d.language}</span>
-                  {d.saved_to_yandex && <span className="pill pill-green !py-0">Saved</span>}
-                </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-semibold truncate">To: {d.to_name || d.to_addr}</div>
+                <div className="text-sm truncate mt-0.5">{d.subject}</div>
+                <div className="text-xs text-[--text-tertiary] truncate mt-1">{d.body?.slice(0, 120)}</div>
               </div>
-            </button>
+              <div className="flex flex-col items-end gap-1 shrink-0">
+                <button data-testid={`draft-row-delete-${d.id}`} onClick={(e) => removeOne(d.id, e)} className="p-1 text-[--text-tertiary] hover:text-[--accent-alert] opacity-0 group-hover:opacity-100 transition-opacity" title="Delete">
+                  <Trash2 size={12} />
+                </button>
+                <span className="pill pill-blue !py-0">{d.language}</span>
+                {d.saved_to_yandex && <span className="pill pill-green !py-0">Saved</span>}
+              </div>
+            </div>
           ))}
         </div>
 

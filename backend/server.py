@@ -399,12 +399,14 @@ async def imap_disconnect(user=Depends(get_current_user)):
 
 @api_router.post("/reset")
 async def reset_data(data: ResetIn, user=Depends(get_current_user)):
-    """Wipe all synced data for the current user. Optionally forget credentials."""
+    """Wipe all synced data + campaigns + audiences for the current user."""
     uid = user["id"]
     await db.emails.delete_many({"user_id": uid})
     await db.threads.delete_many({"user_id": uid})
     await db.drafts.delete_many({"user_id": uid})
     await db.companies.delete_many({"user_id": uid})
+    await db.campaigns.delete_many({"user_id": uid})
+    await db.audiences.delete_many({"user_id": uid})
     update = {"style_profile": None, "last_synced_at": None}
     if data.forget_credentials:
         update["yandex_password_enc"] = None
@@ -926,6 +928,12 @@ async def delete_draft(draft_id: str, user=Depends(get_current_user)):
     await db.drafts.delete_one({"id": draft_id, "user_id": user["id"]})
     return {"ok": True}
 
+@api_router.delete("/drafts")
+async def clear_all_drafts(user=Depends(get_current_user)):
+    """Delete ALL standalone drafts (does NOT touch campaign drafts)."""
+    result = await db.drafts.delete_many({"user_id": user["id"], "campaign_id": {"$exists": False}})
+    return {"ok": True, "deleted": result.deleted_count}
+
 @api_router.post("/drafts/{draft_id}/save-to-yandex")
 async def save_draft(draft_id: str, user=Depends(get_current_user)):
     d = await db.drafts.find_one({"id": draft_id, "user_id": user["id"]}, {"_id": 0})
@@ -1205,44 +1213,46 @@ async def _generate_campaign_draft_body(user, contact: dict, campaign: dict) -> 
     style_json = _json.dumps(style or {}, ensure_ascii=False)[:3000] if style else "(no style profile yet — use a professional yet warm tone)"
 
     personalized_subject = _personalize(campaign["subject"], contact)
-    personalized_brief = _personalize(campaign["brief"], contact)
+    # For personal-domain contacts, don't bake a fake "company" into placeholders — fall back to first name
+    is_personal = (contact.get("company", "") or "").lower().startswith("personal") or not (contact.get("company") or "").strip()
+    contact_for_personalize = dict(contact)
+    if is_personal:
+        # Empty out company so {{company}} doesn't render as "Personal (gmail.com)" inside the body
+        contact_for_personalize["company"] = ""
+    personalized_brief = _personalize(campaign["brief"], contact_for_personalize)
 
     prompt = f"""=== YOUR IDENTITY ===
 You are writing AS: **{user_name}** <{user_yandex}>. Never sign with another name.
 
-=== CAMPAIGN ===
-Campaign name (internal): {campaign['name']}
-Subject line (already chosen — DO NOT change): {personalized_subject}
-Desired tone: {campaign.get('tone','warm')}
-Language: {lang}
+=== RECIPIENT ===
+Name: {contact.get('name','') or '(unknown)'}
+Email: {contact_email}
+{"Company: " + contact.get('company','') if not is_personal else "Type: personal contact (no business affiliation)"}
 
 === USER WRITING STYLE PROFILE ===
 {style_json}
 
-=== RECIPIENT ===
-Name: {contact.get('name','')}
-Email: {contact_email}
-Company: {contact.get('company','')}
-Domain: {domain}
-
 === RECENT CONVERSATIONS WITH THIS RECIPIENT ===
 {person_dump}
 
-=== OTHER CONTACTS AT {domain} ===
-{domain_dump}
+{"=== OTHER CONTACTS AT " + domain + " ===" if not is_personal else ""}
+{domain_dump if not is_personal else ""}
 
-=== CAMPAIGN BRIEF (instructions for what to write) ===
+=== CAMPAIGN BRIEF (these are INSTRUCTIONS for what the email should accomplish — they are NOT the email itself) ===
 {personalized_brief}
 
-=== RULES (NON-NEGOTIABLE) ===
-1. Write in {lang}. Match {user_name}'s writing style above.
-2. Use ONLY facts from the brief and the conversations above. Do NOT invent prices, dates, names, commitments not mentioned.
-3. If the brief contains placeholders that are already filled, do NOT leave any remaining {{ }} placeholders.
-4. Output ONLY the email BODY in plain text. No subject. No markdown. No preamble. No "[your name]" — sign as {user_name} if a signature is in the style profile.
-5. Keep it concise. Do not pad with filler.
-6. Open with an appropriate greeting matching the recipient's name and the style profile. Close with a clear next-step / CTA if the brief asks for one.
+=== STRICT OUTPUT RULES — READ CAREFULLY ===
+1. The brief above is a SET OF INSTRUCTIONS, not text to copy. Translate the instructions into a natural-sounding email — do NOT paste the brief verbatim, do NOT echo instruction words like "quirky", "warm", "formal", "direct", "tone", "CTA", "pitch", "mention", etc.
+2. Do NOT write the recipient's email address anywhere in the body. Do NOT write the literal company string in the body unless the brief explicitly tells you to use the company name.
+3. Do NOT label or include section headers like "Subject:", "Body:", "Tone:", "[Your name]", "[Signature]". Output ONLY the email body content.
+4. Do NOT mention any metadata about the campaign (tone, language, audience type, "personal contact", "gmail.com" etc.).
+5. Write in {lang}. Match {user_name}'s writing style above (greeting style, sign-off, length, formality, punctuation).
+6. Use ONLY facts from the brief and the conversations above. Do NOT invent prices, deadlines, numbers, or commitments not present in the brief.
+7. Open with a natural greeting (e.g. "Hi {contact.get('name','').split(' ')[0] or 'there'},"). Close with {user_name}'s typical sign-off from the style profile.
+8. If the brief contains placeholder text (curly braces) that wasn't substituted, IGNORE that placeholder — do not include the braces in the output.
+9. Output ONLY plain text. No markdown, no preamble, no quoted text, no signature placeholders.
 
-Now write the email body."""
+Now write a natural, well-crafted email that achieves the goals in the brief, written in {user_name}'s voice."""
 
     chat = LlmChat(
         api_key=EMERGENT_LLM_KEY,
@@ -1250,8 +1260,10 @@ Now write the email body."""
         system_message=(
             f"You are an expert email-marketing copywriter writing on behalf of {user_name} <{user_yandex}>. "
             f"You write ONE personalized email per recipient. "
+            f"You write natural human emails — you NEVER echo instruction words, metadata, tones, labels, the recipient's email address, or section headers into the email body. "
+            f"The brief is INSTRUCTIONS, not text to paste. "
             f"You are factually grounded — never invent details. "
-            f"You match the user's writing style and reply in the specified language. "
+            f"Match the user's writing style and reply in the specified language. "
             f"Output ONLY the email body in plain text."
         ),
     ).with_model("openai", "gpt-5.2")
