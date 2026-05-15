@@ -36,7 +36,8 @@ export default function Dashboard() {
       toast.success(`Synced ${data.inbox + data.outbox} emails → ${data.threads} threads, ${data.companies} companies`);
       await load();
     } catch (e) {
-      toast.error(e.response?.data?.detail || "Sync failed");
+      const detail = e.response?.data?.detail || e.message || "Sync failed";
+      toast.error("Sync failed", { description: String(detail).slice(0, 400), duration: 10000 });
     } finally { setSyncing(false); }
   };
 

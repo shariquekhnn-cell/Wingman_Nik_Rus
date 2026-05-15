@@ -284,43 +284,47 @@ def fetch_folder_emails(imap: imaplib.IMAP4_SSL, folder: str, limit: int) -> lis
     return results
 
 
-def _find_drafts_folder(imap: imaplib.IMAP4_SSL) -> str:
-    """Return the actual Drafts folder name. Yandex localizes it ('Drafts' or 'Черновики')."""
+def _find_special_folder(imap: imaplib.IMAP4_SSL, flag: str, fallbacks: list) -> str:
+    """Find an IMAP folder by RFC 6154 special-use flag (e.g. \\Drafts, \\Sent). Fallback to common names."""
     try:
         typ, data = imap.list()
-        if typ != "OK" or not data:
-            return "Drafts"
-        candidates = []
-        for raw in data:
-            if not raw:
-                continue
-            line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
-            # Prefer entries with \Drafts special-use flag
-            if "\\Drafts" in line:
-                # Parse folder name (last quoted token, or last token)
-                m = re.search(r'"([^"]+)"\s*$', line)
-                if m:
-                    candidates.insert(0, m.group(1))
+        if typ == "OK" and data:
+            for raw in data:
+                if not raw:
                     continue
-                parts = line.split()
-                if parts:
-                    candidates.insert(0, parts[-1].strip('"'))
-        for c in candidates:
-            return c
-        # Fallback: try common names
-        for name in ("Drafts", "Черновики", "INBOX/Drafts", "[Gmail]/Drafts"):
+                line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+                if flag in line:
+                    m = re.search(r'"([^"]+)"\s*$', line)
+                    if m:
+                        return m.group(1)
+                    parts = line.split()
+                    if parts:
+                        return parts[-1].strip('"')
+    except Exception as e:
+        logger.warning(f"_find_special_folder LIST error: {e}")
+    for name in fallbacks:
+        try:
             typ, _ = imap.select(f'"{name}"', readonly=True)
             if typ == "OK":
                 return name
-    except Exception as e:
-        logger.warning(f"_find_drafts_folder error: {e}")
-    return "Drafts"
+        except Exception:
+            continue
+    return fallbacks[0] if fallbacks else "INBOX"
+
+
+def _find_drafts_folder(imap: imaplib.IMAP4_SSL) -> str:
+    return _find_special_folder(imap, "\\Drafts", ["Drafts", "Черновики", "INBOX/Drafts"])
+
+
+def _find_sent_folder(imap: imaplib.IMAP4_SSL) -> str:
+    return _find_special_folder(imap, "\\Sent", ["Sent", "Отправленные", "Sent Items", "INBOX/Sent"])
 
 
 def save_draft_to_yandex(imap: imaplib.IMAP4_SSL, from_addr: str, from_name: str,
                           to_addr: str, to_name: str, subject: str, body: str,
                           in_reply_to: str = "", references: str = "") -> tuple:
     """Save a draft to Yandex Drafts folder. Returns (ok: bool, error: str)."""
+    last_err = "unknown"
     try:
         from email.utils import formataddr, make_msgid, formatdate
         msg = EmailMessage()
@@ -336,16 +340,18 @@ def save_draft_to_yandex(imap: imaplib.IMAP4_SSL, from_addr: str, from_name: str
         msg.set_content(body or "", subtype="plain", charset="utf-8")
 
         folder = _find_drafts_folder(imap)
-        # Yandex sometimes wants no quotes; try both
+        # imaplib.Time2Internaldate requires tz-aware datetime on modern Python
+        when = datetime.now(timezone.utc)
         for folder_arg in (f'"{folder}"', folder):
             try:
-                result = imap.append(folder_arg, "\\Draft", imaplib.Time2Internaldate(datetime.now()), msg.as_bytes())
+                result = imap.append(folder_arg, "\\Draft", imaplib.Time2Internaldate(when), msg.as_bytes())
                 if result and result[0] == "OK":
                     return True, ""
+                last_err = f"APPEND to {folder_arg} returned {result}"
             except Exception as e:
                 last_err = str(e)
                 continue
-        return False, f"APPEND to {folder} failed: {last_err if 'last_err' in dir() else 'unknown'}"
+        return False, f"APPEND to {folder} failed: {last_err}"
     except Exception as e:
         logger.error(f"save_draft_to_yandex failed: {e}")
         return False, str(e)
@@ -389,7 +395,8 @@ async def mailbox_sync(user=Depends(get_current_user)):
         imap = _connect_imap(yandex_email, password)
         try:
             inbox = fetch_folder_emails(imap, "INBOX", 250)
-            sent = fetch_folder_emails(imap, "Sent", 250)
+            sent_folder = _find_sent_folder(imap)
+            sent = fetch_folder_emails(imap, sent_folder, 250)
         finally:
             try: imap.logout()
             except Exception: pass

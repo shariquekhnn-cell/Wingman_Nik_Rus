@@ -63,7 +63,8 @@ export default function Drafts() {
       toast.success("Saved to Yandex Drafts folder");
       await load();
     } catch (e) {
-      toast.error(e.response?.data?.detail || "Failed");
+      const detail = e.response?.data?.detail || e.message || "Failed";
+      toast.error("Could not save draft to Yandex", { description: String(detail).slice(0, 400), duration: 10000 });
     } finally { setBusy(false); }
   };
 
