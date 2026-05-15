@@ -259,58 +259,99 @@ def extract_company_from_email(addr: str, name: str = "") -> Optional[dict]:
     return {"domain": domain, "company": company_name, "contact_name": name or addr.split("@")[0]}
 
 
-def fetch_folder_emails(imap: imaplib.IMAP4_SSL, folder: str, limit: int) -> list:
-    """Synchronous IMAP fetch; runs inside thread pool."""
+def _parse_imap_message(raw: bytes, folder: str, uid_str: str) -> Optional[dict]:
+    try:
+        msg = email_lib.message_from_bytes(raw)
+        subject = _decode_header_str(msg.get("Subject", ""))
+        from_name, from_addr = parseaddr(_decode_header_str(msg.get("From", "")))
+        to_name, to_addr = parseaddr(_decode_header_str(msg.get("To", "")))
+        date_str = msg.get("Date", "")
+        try:
+            sent_at = parsedate_to_datetime(date_str).astimezone(timezone.utc).isoformat() if date_str else datetime.now(timezone.utc).isoformat()
+        except Exception:
+            sent_at = datetime.now(timezone.utc).isoformat()
+        body = _get_body(msg)
+        message_id = msg.get("Message-ID", "") or msg.get("Message-Id", "") or uid_str
+        return {
+            "message_id": message_id.strip(),
+            "imap_uid": int(uid_str) if uid_str.isdigit() else 0,
+            "in_reply_to": (msg.get("In-Reply-To", "") or "").strip(),
+            "references": (msg.get("References", "") or "").strip(),
+            "subject": subject,
+            "from_name": from_name,
+            "from_addr": from_addr.lower() if from_addr else "",
+            "to_name": to_name,
+            "to_addr": to_addr.lower() if to_addr else "",
+            "body": body,
+            "snippet": body[:280],
+            "sent_at": sent_at,
+            "folder": folder,
+            "language": detect_language(body or subject),
+        }
+    except Exception as e:
+        logger.warning(f"parse error uid={uid_str}: {e}")
+        return None
+
+
+def _bulk_fetch_uids(imap: imaplib.IMAP4_SSL, uids: list, chunk: int = 100) -> list:
+    """Fetch many messages in one IMAP FETCH command per chunk. Returns [(uid_str, raw_bytes), ...]."""
+    out = []
+    for i in range(0, len(uids), chunk):
+        batch = uids[i:i+chunk]
+        ids_str = b",".join(batch).decode() if isinstance(batch[0], bytes) else ",".join(batch)
+        try:
+            typ, data = imap.uid("FETCH", ids_str, "(RFC822)")
+        except Exception as e:
+            logger.warning(f"bulk fetch error: {e}")
+            continue
+        if typ != "OK" or not data:
+            continue
+        for entry in data:
+            if isinstance(entry, tuple) and len(entry) >= 2:
+                meta = entry[0]
+                raw = entry[1]
+                if not raw:
+                    continue
+                m = re.search(rb"UID\s+(\d+)", meta or b"")
+                uid = m.group(1).decode() if m else ""
+                out.append((uid, raw))
+    return out
+
+
+def fetch_folder_emails(imap: imaplib.IMAP4_SSL, folder: str, limit: int, since_uid: int = 0) -> tuple:
+    """Bulk-fetch emails from a folder.
+    If since_uid > 0: incremental — only fetch UIDs greater than since_uid (no limit).
+    Else: full — fetch the last `limit` messages.
+    Returns (list_of_parsed_emails, highest_uid_seen).
+    """
     results = []
+    highest = since_uid
     try:
         status_, _ = imap.select(f'"{folder}"', readonly=True)
         if status_ != "OK":
-            return results
-        status_, data = imap.search(None, "ALL")
+            return results, highest
+        if since_uid > 0:
+            status_, data = imap.uid("SEARCH", None, f"UID {since_uid + 1}:*")
+        else:
+            status_, data = imap.uid("SEARCH", None, "ALL")
         if status_ != "OK" or not data or not data[0]:
-            return results
-        ids = data[0].split()
-        ids = ids[-limit:] if len(ids) > limit else ids
-        for uid in reversed(ids):
-            try:
-                status_, msg_data = imap.fetch(uid, "(RFC822)")
-                if status_ != "OK" or not msg_data or not msg_data[0]:
-                    continue
-                raw = msg_data[0][1]
-                msg = email_lib.message_from_bytes(raw)
-                subject = _decode_header_str(msg.get("Subject", ""))
-                from_name, from_addr = parseaddr(_decode_header_str(msg.get("From", "")))
-                to_name, to_addr = parseaddr(_decode_header_str(msg.get("To", "")))
-                date_str = msg.get("Date", "")
-                try:
-                    sent_at = parsedate_to_datetime(date_str).astimezone(timezone.utc).isoformat() if date_str else datetime.now(timezone.utc).isoformat()
-                except Exception:
-                    sent_at = datetime.now(timezone.utc).isoformat()
-                body = _get_body(msg)
-                message_id = msg.get("Message-ID", "") or msg.get("Message-Id", "") or str(uid)
-                in_reply_to = msg.get("In-Reply-To", "") or ""
-                references = msg.get("References", "") or ""
-                results.append({
-                    "message_id": message_id.strip(),
-                    "in_reply_to": in_reply_to.strip(),
-                    "references": references.strip(),
-                    "subject": subject,
-                    "from_name": from_name,
-                    "from_addr": from_addr.lower() if from_addr else "",
-                    "to_name": to_name,
-                    "to_addr": to_addr.lower() if to_addr else "",
-                    "body": body,
-                    "snippet": body[:280],
-                    "sent_at": sent_at,
-                    "folder": folder,
-                    "language": detect_language(body or subject),
-                })
-            except Exception as e:
-                logger.warning(f"fetch error uid={uid}: {e}")
+            return results, highest
+        uids = data[0].split()
+        if since_uid == 0 and len(uids) > limit:
+            uids = uids[-limit:]
+        if not uids:
+            return results, highest
+        fetched = _bulk_fetch_uids(imap, uids)
+        for uid_str, raw in fetched:
+            parsed = _parse_imap_message(raw, folder, uid_str)
+            if not parsed:
                 continue
+            results.append(parsed)
+            if parsed["imap_uid"] > highest:
+                highest = parsed["imap_uid"]
     except Exception as e:
         logger.warning(f"folder {folder} error: {e}")
-    return results
+    return results, highest
 
 
 def _find_special_folder(imap: imaplib.IMAP4_SSL, flag: str, fallbacks: list) -> str:
@@ -407,7 +448,7 @@ async def reset_data(data: ResetIn, user=Depends(get_current_user)):
     await db.companies.delete_many({"user_id": uid})
     await db.campaigns.delete_many({"user_id": uid})
     await db.audiences.delete_many({"user_id": uid})
-    update = {"style_profile": None, "last_synced_at": None}
+    update = {"style_profile": None, "last_synced_at": None, "last_uids": {}}
     if data.forget_credentials:
         update["yandex_password_enc"] = None
     await db.users.update_one({"id": uid}, {"$set": update})
@@ -425,34 +466,51 @@ async def mailbox_sync(user=Depends(get_current_user)):
     def _sync():
         imap = _connect_imap(yandex_email, password)
         try:
-            inbox = fetch_folder_emails(imap, "INBOX", 250)
             sent_folder = _find_sent_folder(imap)
-            sent = fetch_folder_emails(imap, sent_folder, 250)
+            last_uids = user.get("last_uids") or {}
+            inbox, inbox_last = fetch_folder_emails(imap, "INBOX", 250, since_uid=int(last_uids.get("INBOX") or 0))
+            sent, sent_last = fetch_folder_emails(imap, sent_folder, 250, since_uid=int(last_uids.get(sent_folder) or 0))
         finally:
             try: imap.logout()
             except Exception: pass
-        return inbox, sent
+        return inbox, sent, inbox_last, sent_last, sent_folder
 
     try:
-        inbox, sent = await asyncio.get_event_loop().run_in_executor(None, _sync)
+        inbox, sent, inbox_last_uid, sent_last_uid, sent_folder = await asyncio.get_event_loop().run_in_executor(None, _sync)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Sync failed: {e}")
 
-    # Clear and insert
-    await db.emails.delete_many({"user_id": user["id"]})
-    await db.companies.delete_many({"user_id": user["id"]})
-    await db.threads.delete_many({"user_id": user["id"]})
-
-    companies_map = {}
-    docs = []
-    threads_map = {}  # key -> thread dict
     user_yandex = (user.get("yandex_email") or "").lower()
 
+    # Insert new emails (skip duplicates by message_id)
+    existing_mids = set()
+    cursor = db.emails.find({"user_id": user["id"]}, {"_id": 0, "message_id": 1})
+    async for row in cursor:
+        if row.get("message_id"):
+            existing_mids.add(row["message_id"])
+
+    new_docs = []
     for e in inbox + sent:
-        e_id = str(uuid.uuid4())
+        mid = (e.get("message_id") or "").strip()
+        if mid and mid in existing_mids:
+            continue
         direction = "inbox" if e["folder"] == "INBOX" else "outbox"
-        e_doc = {**e, "id": e_id, "user_id": user["id"], "direction": direction}
-        docs.append(e_doc)
+        new_docs.append({**e, "id": str(uuid.uuid4()), "user_id": user["id"], "direction": direction})
+        if mid:
+            existing_mids.add(mid)
+    if new_docs:
+        await db.emails.insert_many(new_docs)
+
+    # Rebuild threads + companies from full DB
+    all_emails = await db.emails.find({"user_id": user["id"]}, {"_id": 0}).sort("sent_at", 1).to_list(20000)
+    await db.threads.delete_many({"user_id": user["id"]})
+    await db.companies.delete_many({"user_id": user["id"]})
+
+    companies_map = {}
+    threads_map = {}
+
+    for e in all_emails:
+        direction = e.get("direction", "inbox")
         # company extraction from "other side"
         other_addr = e["from_addr"] if direction == "inbox" else e["to_addr"]
         other_name = e["from_name"] if direction == "inbox" else e["to_name"]
@@ -501,7 +559,7 @@ async def mailbox_sync(user=Depends(get_current_user)):
             }
         t = threads_map[tkey]
         t["messages"].append({
-            "email_id": e_id,
+            "email_id": e["id"],
             "direction": direction,
             "from_name": e["from_name"], "from_addr": e["from_addr"],
             "to_name": e["to_name"], "to_addr": e["to_addr"],
@@ -522,9 +580,6 @@ async def mailbox_sync(user=Depends(get_current_user)):
         # update other_party with most recent non-empty name
         if not t["other_party_name"] and other_name:
             t["other_party_name"] = other_name
-
-    if docs:
-        await db.emails.insert_many(docs)
 
     # Finalize and store threads
     thread_docs = []
@@ -555,11 +610,19 @@ async def mailbox_sync(user=Depends(get_current_user)):
             nm = e["from_name"].strip()
             if nm and len(nm) > len(user_display_name):
                 user_display_name = nm
+    # Update last_uids for incremental sync next time
+    last_uids = user.get("last_uids") or {}
+    if inbox_last_uid:
+        last_uids["INBOX"] = max(int(inbox_last_uid), int(last_uids.get("INBOX") or 0))
+    if sent_last_uid:
+        last_uids[sent_folder] = max(int(sent_last_uid), int(last_uids.get(sent_folder) or 0))
+
     await db.users.update_one(
         {"id": user["id"]},
         {"$set": {
             "last_synced_at": datetime.now(timezone.utc).isoformat(),
             "display_name": user_display_name or user_yandex.split("@")[0],
+            "last_uids": last_uids,
         }},
     )
 
@@ -569,8 +632,9 @@ async def mailbox_sync(user=Depends(get_current_user)):
     except Exception as ex:
         logger.warning(f"campaign stats refresh failed: {ex}")
     return {
-        "inbox": len(inbox),
-        "outbox": len(sent),
+        "inbox": len([e for e in inbox + sent if e.get("folder") == "INBOX"]),
+        "outbox": len([e for e in inbox + sent if e.get("folder") != "INBOX"]),
+        "new": len(new_docs),
         "companies": len(company_docs),
         "threads": len(thread_docs),
     }
@@ -1608,3 +1672,27 @@ app.add_middleware(
 @app.on_event("shutdown")
 async def shutdown_db_client():
     client.close()
+
+
+@app.on_event("startup")
+async def create_indexes():
+    try:
+        await db.emails.create_index([("user_id", 1), ("sent_at", -1)])
+        await db.emails.create_index([("user_id", 1), ("direction", 1), ("sent_at", -1)])
+        await db.emails.create_index([("user_id", 1), ("to_addr", 1)])
+        await db.emails.create_index([("user_id", 1), ("from_addr", 1)])
+        await db.emails.create_index([("user_id", 1), ("message_id", 1)])
+        await db.threads.create_index([("user_id", 1), ("last_at", -1)])
+        await db.threads.create_index([("user_id", 1), ("other_party_addr", 1)])
+        await db.threads.create_index([("user_id", 1), ("id", 1)])
+        await db.drafts.create_index([("user_id", 1), ("created_at", -1)])
+        await db.drafts.create_index([("user_id", 1), ("campaign_id", 1)])
+        await db.drafts.create_index([("user_id", 1), ("id", 1)])
+        await db.campaigns.create_index([("user_id", 1), ("created_at", -1)])
+        await db.companies.create_index([("user_id", 1), ("email_count", -1)])
+        # Clean up legacy null yandex_email rows then create non-unique index
+        await db.users.delete_many({"yandex_email": None})
+        await db.users.create_index([("yandex_email", 1)])
+        logger.info("MongoDB indexes ready")
+    except Exception as e:
+        logger.warning(f"index creation: {e}")
