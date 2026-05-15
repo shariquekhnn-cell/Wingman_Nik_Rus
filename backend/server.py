@@ -366,6 +366,7 @@ async def mailbox_sync(user=Depends(get_current_user)):
     companies_map = {}
     docs = []
     threads_map = {}  # key -> thread dict
+    user_yandex = (user.get("yandex_email") or "").lower()
 
     for e in inbox + sent:
         e_id = str(uuid.uuid4())
@@ -375,7 +376,9 @@ async def mailbox_sync(user=Depends(get_current_user)):
         # company extraction from "other side"
         other_addr = e["from_addr"] if direction == "inbox" else e["to_addr"]
         other_name = e["from_name"] if direction == "inbox" else e["to_name"]
-        c = extract_company_from_email(other_addr, other_name)
+        # Skip the user's own email — they are not their own contact
+        skip_company = bool(other_addr and other_addr.lower() == user_yandex)
+        c = None if skip_company else extract_company_from_email(other_addr, other_name)
         if c:
             key = c["domain"]
             if key not in companies_map:
@@ -384,14 +387,21 @@ async def mailbox_sync(user=Depends(get_current_user)):
                     "user_id": user["id"],
                     "domain": c["domain"],
                     "company": c["company"],
-                    "contacts": set(),
+                    "contacts_by_email": {},  # canonical: email -> best display name
                     "email_count": 0,
                     "last_seen": e["sent_at"],
                 }
-            companies_map[key]["contacts"].add(f"{other_name or ''}|{other_addr}")
-            companies_map[key]["email_count"] += 1
-            if e["sent_at"] > companies_map[key]["last_seen"]:
-                companies_map[key]["last_seen"] = e["sent_at"]
+            cm = companies_map[key]
+            email_lc = other_addr.lower()
+            existing = cm["contacts_by_email"].get(email_lc, "")
+            new_name = (other_name or "").strip()
+            if new_name and (not existing or len(new_name) > len(existing)):
+                cm["contacts_by_email"][email_lc] = new_name
+            elif email_lc not in cm["contacts_by_email"]:
+                cm["contacts_by_email"][email_lc] = new_name
+            cm["email_count"] += 1
+            if e["sent_at"] > cm["last_seen"]:
+                cm["last_seen"] = e["sent_at"]
 
         # Thread grouping by (normalized subject, other_party)
         nsubj = normalize_subject(e.get("subject", ""))
@@ -449,10 +459,7 @@ async def mailbox_sync(user=Depends(get_current_user)):
 
     company_docs = []
     for c in companies_map.values():
-        contacts = []
-        for s in c["contacts"]:
-            nm, ad = s.split("|", 1)
-            contacts.append({"name": nm, "email": ad})
+        contacts = [{"name": nm, "email": em} for em, nm in c["contacts_by_email"].items()]
         company_docs.append({
             "id": c["id"], "user_id": user["id"], "domain": c["domain"],
             "company": c["company"], "contacts": contacts,
@@ -461,9 +468,19 @@ async def mailbox_sync(user=Depends(get_current_user)):
     if company_docs:
         await db.companies.insert_many(company_docs)
 
+    # Compute user identity (display name) from sent emails
+    user_display_name = ""
+    for e in sent:
+        if e.get("from_name") and (e.get("from_addr") or "").lower() == user_yandex:
+            nm = e["from_name"].strip()
+            if nm and len(nm) > len(user_display_name):
+                user_display_name = nm
     await db.users.update_one(
         {"id": user["id"]},
-        {"$set": {"last_synced_at": datetime.now(timezone.utc).isoformat()}},
+        {"$set": {
+            "last_synced_at": datetime.now(timezone.utc).isoformat(),
+            "display_name": user_display_name or user_yandex.split("@")[0],
+        }},
     )
     return {
         "inbox": len(inbox),
@@ -591,17 +608,17 @@ async def get_style(user=Depends(get_current_user)):
 
 # ---------- Drafts ----------
 async def _build_draft_context(user_id: str, thread: dict) -> dict:
-    """Build the 3-level context: full current thread + recent person threads + recent domain threads."""
+    """Return FULL message bodies from related threads (same person + same domain)."""
     other_addr = (thread.get("other_party_addr") or "").lower()
     domain = other_addr.split("@")[-1] if "@" in other_addr else ""
-    other_person_threads = []
+    person_threads = []
     domain_threads = []
     if other_addr:
         cursor = db.threads.find(
             {"user_id": user_id, "other_party_addr": other_addr, "id": {"$ne": thread["id"]}},
-            {"_id": 0, "subject": 1, "last_snippet": 1, "last_at": 1, "message_count": 1, "other_party_name": 1},
-        ).sort("last_at", -1).limit(3)
-        other_person_threads = await cursor.to_list(3)
+            {"_id": 0},
+        ).sort("last_at", -1).limit(10)
+        person_threads = await cursor.to_list(10)
     if domain:
         cursor = db.threads.find(
             {
@@ -612,92 +629,116 @@ async def _build_draft_context(user_id: str, thread: dict) -> dict:
                     {"other_party_addr": {"$ne": other_addr}},
                 ],
             },
-            {"_id": 0, "subject": 1, "last_snippet": 1, "last_at": 1, "other_party_addr": 1, "other_party_name": 1, "message_count": 1},
-        ).sort("last_at", -1).limit(5)
-        domain_threads = await cursor.to_list(5)
-    return {"person_threads": other_person_threads, "domain_threads": domain_threads, "domain": domain}
+            {"_id": 0},
+        ).sort("last_at", -1).limit(10)
+        domain_threads = await cursor.to_list(10)
+    return {"person_threads": person_threads, "domain_threads": domain_threads, "domain": domain}
+
+
+def _dump_thread_full(t: dict, user_yandex: str, max_msgs: int = 30, body_cap: int = 1800) -> str:
+    """Dump a thread as a chronological transcript with full bodies."""
+    msgs = sorted(t.get("messages", []), key=lambda m: m.get("sent_at", ""))[:max_msgs]
+    lines = [f"[Thread] Subject: \"{t.get('subject','')}\"  With: {t.get('other_party_name') or ''} <{t.get('other_party_addr','')}>  ({len(msgs)} msgs)"]
+    for m in msgs:
+        is_user = (m.get("from_addr") or "").lower() == user_yandex or m.get("direction") == "outbox"
+        who = "YOU (the user)" if is_user else f"{m.get('from_name') or m.get('from_addr') or 'OTHER'} <{m.get('from_addr','')}>"
+        when = (m.get("sent_at") or "")[:19]
+        lang = m.get("language", "")
+        body = (m.get("body") or "")[:body_cap]
+        lines.append(f"\n--- [{when}] [{lang}] FROM {who} ---\n{body}")
+    return "\n".join(lines)
 
 
 async def _generate_draft_text(user, thread: dict, instructions: Optional[str], current_body: Optional[str] = None) -> tuple:
-    """Returns (body, language, reply_subject, latest_inbound_message)."""
+    """Returns (body, language, reply_subject, target_message)."""
     u = await db.users.find_one({"id": user["id"]}, {"_id": 0})
     style = u.get("style_profile")
     if not style:
         style = await analyze_writing_style(user["id"])
+    user_yandex = (u.get("yandex_email") or "").lower()
+    user_name = u.get("display_name") or user_yandex.split("@")[0]
 
     messages = thread.get("messages", [])
-    # Find the latest inbound message to reply to (or last message if no inbound)
-    inbound_msgs = [m for m in messages if m.get("direction") == "inbox"]
-    target = inbound_msgs[-1] if inbound_msgs else messages[-1] if messages else None
+    inbound = [m for m in messages if m.get("direction") == "inbox" or (m.get("from_addr") or "").lower() != user_yandex]
+    target = inbound[-1] if inbound else (messages[-1] if messages else None)
     if not target:
         raise HTTPException(status_code=400, detail="Thread is empty")
     lang = target.get("language") or thread.get("language") or "en"
 
-    # Build conversation transcript
-    transcript_lines = []
-    for m in messages[-12:]:  # cap at last 12 messages
-        who = "YOU" if m.get("direction") == "outbox" else (m.get("from_name") or m.get("from_addr") or "OTHER")
-        when = m.get("sent_at", "")[:19]
-        body_trunc = (m.get("body") or "")[:1500]
-        transcript_lines.append(f"[{when}] {who}:\n{body_trunc}")
-    transcript = "\n\n---\n\n".join(transcript_lines)
+    # Full current thread (chronological, full bodies)
+    current_dump = _dump_thread_full(thread, user_yandex, max_msgs=30, body_cap=2500)
 
-    # Build cross-context
+    # Cross-context (same person + same company domain) — FULL bodies, chronologically merged
     ctx = await _build_draft_context(user["id"], thread)
-
-    def _fmt_threads(threads_list, header):
-        if not threads_list:
-            return ""
-        lines = [header]
-        for t in threads_list:
-            other = t.get("other_party_name") or t.get("other_party_addr") or ""
-            lines.append(f"- [{t.get('last_at','')[:10]}] Subject: \"{t.get('subject','')}\" — with {other} — {t.get('message_count','?')} msgs — snippet: {(t.get('last_snippet','') or '')[:160]}")
-        return "\n".join(lines)
-
-    person_ctx = _fmt_threads(ctx["person_threads"], f"OTHER RECENT THREADS WITH THIS SAME PERSON ({thread.get('other_party_addr','')}):")
-    domain_ctx = _fmt_threads(ctx["domain_threads"], f"OTHER RECENT THREADS WITH PEOPLE FROM THE SAME COMPANY (@{ctx['domain']}):")
+    person_blocks = "\n\n".join(_dump_thread_full(t, user_yandex, max_msgs=20, body_cap=1500) for t in ctx["person_threads"]) or "(none)"
+    domain_blocks = "\n\n".join(_dump_thread_full(t, user_yandex, max_msgs=15, body_cap=1200) for t in ctx["domain_threads"]) or "(none)"
 
     import json as _json
-    style_json = _json.dumps(style, ensure_ascii=False)[:4000]
+    style_json = _json.dumps(style, ensure_ascii=False)[:3500]
 
     if current_body:
-        action_block = f"""You previously drafted the reply below. The user wants you to REVISE it according to their feedback.
+        action_block = f"""You previously drafted the reply below. Now REVISE it based on the user's feedback. Keep what works; change what the user asked. Do NOT drop facts that were already correctly referenced.
 
 PREVIOUS DRAFT:
+\"\"\"
 {current_body[:6000]}
+\"\"\"
 
-USER FEEDBACK / INSTRUCTIONS FOR THE REVISION:
-{instructions or "Improve it. Make it more aligned with the user's style."}"""
+USER FEEDBACK FOR REVISION:
+{instructions or "Improve clarity, faithfulness, and alignment with the user's style."}"""
     else:
-        action_block = f"""Write a NEW reply to the latest inbound message in this thread.
+        action_block = f"""Write a NEW reply to the latest inbound message in the CURRENT THREAD.
 
-ADDITIONAL INSTRUCTIONS FROM USER (optional):
+ADDITIONAL INSTRUCTIONS FROM USER (optional — follow precisely):
 {instructions or "(none)"}"""
 
-    prompt = f"""USER WRITING STYLE PROFILE:
+    target_summary = f"From: {target.get('from_name','')} <{target.get('from_addr','')}>\nSubject: {target.get('subject','')}\nDate: {(target.get('sent_at') or '')[:19]}\n\n{(target.get('body') or '')[:4000]}"
+
+    prompt = f"""=== YOUR IDENTITY (CRITICAL — DO NOT GET CONFUSED) ===
+You are writing AS: **{user_name}** <{user_yandex}>.
+You are NOT any sender of any email shown below. If an inbound email is FROM someone named "Nikita", that is the OTHER person — YOU are still {user_name}.
+NEVER sign the email with a name other than {user_name}. NEVER refer to yourself as anyone else.
+
+=== USER'S WRITING STYLE PROFILE (JSON, learned from {style.get('samples', '?')} sent emails) ===
 {style_json}
 
-CURRENT THREAD (chronological, oldest first):
-Subject: {thread.get('subject','')}
-With: {thread.get('other_party_name') or ''} <{thread.get('other_party_addr','')}>
+=== CURRENT THREAD (the conversation you must reply to — oldest first) ===
+{current_dump}
 
-{transcript}
+=== LATEST INBOUND MESSAGE (this is what you are replying to) ===
+{target_summary}
 
-{person_ctx}
+=== OTHER PAST CONVERSATIONS WITH THIS SAME PERSON ({thread.get('other_party_addr','')}) ===
+Use these for context only. Reference them only if the user's instruction asks for it or if they are clearly relevant.
+{person_blocks}
 
-{domain_ctx}
+=== OTHER CONVERSATIONS WITH THE SAME COMPANY (@{ctx['domain']}) ===
+Use these to understand the broader business relationship. Reference only when clearly relevant.
+{domain_blocks}
 
+=== ANTI-HALLUCINATION RULES (NON-NEGOTIABLE) ===
+1. Use ONLY facts that appear in the emails above. Do NOT invent figures, dates, names, prices, deadlines, or commitments that are not present in the provided content.
+2. If the user's instruction asks you to "include details from the previous email" or similar, locate those details in the threads above and quote/restate them accurately. If you cannot find them, write the reply WITHOUT inventing — and add a single bracketed note at the end like "[I could not find the specific detail you referenced — please verify.]"
+3. Reply in the SAME language as the latest inbound message (detected: {lang}).
+4. Write in {user_name}'s voice using the style profile.
+5. Output ONLY the email body in plain text. No subject line. No "Dear ..." preamble unless that matches the user's usual greeting style. No markdown. No "[your name]" placeholders — use {user_name} if a signature is needed.
+6. Be specific and concrete. Avoid generic filler ("I hope this finds you well") unless the style profile shows the user uses it.
+
+=== TASK ===
 {action_block}
 
-Now produce the reply email body in the same language as the latest inbound message (detected: {lang}). Use the user's writing style. Output ONLY the email body in plain text (no subject line, no markdown, no preamble, no quoting of the original message). Be contextually aware of the entire thread and other context above."""
+Now produce the email body."""
 
     chat = LlmChat(
         api_key=EMERGENT_LLM_KEY,
         session_id=f"draft-{thread['id']}-{uuid.uuid4()}",
         system_message=(
-            "You are an expert email-drafting assistant. You MUST reply in the SAME language as the most recent inbound email. "
-            "Match the user's writing style precisely (tone, formality, greeting, sign-off, common phrases). "
-            "Output ONLY the email reply body in plain text. No subject line. No markdown. No quoted original. No preamble."
+            f"You are an expert email-drafting assistant writing emails on behalf of {user_name} <{user_yandex}>. "
+            f"Your replies must be factually grounded in the email history provided — NEVER invent facts. "
+            f"Always reply in the language of the most recent inbound email. "
+            f"Match {user_name}'s personal writing style precisely. "
+            f"Output ONLY the email reply body in plain text. No subject. No markdown. No quoted original. No preamble. "
+            f"You are NOT any sender of any email shown — you are always {user_name}."
         ),
     ).with_model("openai", "gpt-5.2")
 
@@ -710,7 +751,7 @@ Now produce the reply email body in the same language as the latest inbound mess
     if reply_subject and not re.match(r"^re:\s*", reply_subject, re.IGNORECASE):
         reply_subject = "Re: " + reply_subject
 
-    return body.strip(), lang, reply_subject, target
+    return (body or "").strip(), lang, reply_subject, target
 
 
 @api_router.post("/drafts/generate")
@@ -815,7 +856,7 @@ async def save_draft(draft_id: str, user=Depends(get_current_user)):
         try:
             ok = save_draft_to_yandex(
                 imap,
-                from_addr=user["yandex_email"], from_name="",
+                from_addr=user["yandex_email"], from_name=user.get("display_name") or "",
                 to_addr=d["to_addr"], to_name=d.get("to_name", ""),
                 subject=d["subject"], body=d["body"],
                 in_reply_to=d.get("in_reply_to_message_id", ""),
