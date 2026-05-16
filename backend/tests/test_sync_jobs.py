@@ -7,6 +7,7 @@ Covers:
 - Backend startup: orphaned queued/running jobs reset to 'error'
 """
 import os
+import sys
 import uuid
 import time
 import subprocess
@@ -278,6 +279,192 @@ class TestSyncActive:
     def test_active_without_auth(self):
         r = requests.get(f"{API}/mailbox/sync/active", timeout=15)
         assert r.status_code in (401, 403)
+
+
+# ----------- Streaming-insert regression: threads/companies/campaigns/style read from db.emails -----------
+
+class TestStreamingInsertRegression:
+    """The new sync path streams emails into db.emails chunk-by-chunk, then calls
+    _perform_sync_persistence with empty inbox/sent. Verify the downstream read
+    APIs (threads/companies/stats/style) still work correctly when emails are
+    already present in db.emails."""
+
+    def _seed_emails(self, mongo, uid, user_email):
+        """Seed 4 emails (2 inbox + 2 outbox) across 2 conversations from 1 company."""
+        now = datetime.now(timezone.utc)
+        docs = [
+            {
+                "id": str(uuid.uuid4()), "user_id": uid,
+                "message_id": f"<msg1-{uid}@acme.com>",
+                "folder": "INBOX", "direction": "inbox",
+                "from_addr": "alice@acme.com", "from_name": "Alice A",
+                "to_addr": user_email, "to_name": "Me",
+                "subject": "Project kickoff", "snippet": "Hi, can we…",
+                "body_text": "Hi, can we sync on the kickoff?", "body_html": "",
+                "sent_at": (now - timedelta(hours=3)).isoformat(),
+                "language": "en", "in_reply_to": "", "references": "",
+            },
+            {
+                "id": str(uuid.uuid4()), "user_id": uid,
+                "message_id": f"<msg2-{uid}@acme.com>",
+                "folder": "Sent", "direction": "outbox",
+                "from_addr": user_email, "from_name": "Test User",
+                "to_addr": "alice@acme.com", "to_name": "Alice A",
+                "subject": "Re: Project kickoff", "snippet": "Sure!",
+                "body_text": "Sure, let's meet Tue.", "body_html": "",
+                "sent_at": (now - timedelta(hours=2)).isoformat(),
+                "language": "en",
+                "in_reply_to": f"<msg1-{uid}@acme.com>", "references": "",
+            },
+            {
+                "id": str(uuid.uuid4()), "user_id": uid,
+                "message_id": f"<msg3-{uid}@acme.com>",
+                "folder": "INBOX", "direction": "inbox",
+                "from_addr": "bob@acme.com", "from_name": "Bob B",
+                "to_addr": user_email, "to_name": "Me",
+                "subject": "Invoice #42", "snippet": "PFA…",
+                "body_text": "PFA the invoice.", "body_html": "",
+                "sent_at": (now - timedelta(hours=1)).isoformat(),
+                "language": "en", "in_reply_to": "", "references": "",
+            },
+            {
+                "id": str(uuid.uuid4()), "user_id": uid,
+                "message_id": f"<msg4-{uid}@acme.com>",
+                "folder": "Sent", "direction": "outbox",
+                "from_addr": user_email, "from_name": "Test User",
+                "to_addr": "bob@acme.com", "to_name": "Bob B",
+                "subject": "Re: Invoice #42", "snippet": "Thanks!",
+                "body_text": "Thanks, paid.", "body_html": "",
+                "sent_at": now.isoformat(),
+                "language": "en",
+                "in_reply_to": f"<msg3-{uid}@acme.com>", "references": "",
+            },
+        ]
+        mongo.emails.insert_many(docs)
+
+    def test_streaming_path_rebuilds_threads_companies_and_api_reflects(self, mongo, user_with_creds):
+        """Consolidated test: call _perform_sync_persistence(inbox=[], sent=[]) on a
+        pre-seeded db.emails collection, then verify the read APIs see the rebuilt
+        threads/companies/stats. Uses a single event loop because Motor's
+        AsyncIOMotorClient (created on server import) binds to the first loop."""
+        import asyncio as _asyncio
+        sys.path.insert(0, "/app/backend")
+        from server import _perform_sync_persistence  # noqa: E402
+
+        uid = user_with_creds["id"]
+        user_email = f"TEST_WC_{uid[:6]}@example.com"
+        self._seed_emails(mongo, uid, user_email)
+
+        user_doc = mongo.users.find_one({"id": uid})
+
+        stub_job_id = str(uuid.uuid4())
+        mongo.sync_jobs.insert_one({
+            "id": stub_job_id, "user_id": uid,
+            "state": "running", "progress": 70, "stage": "rebuilding_threads",
+            "message": "test", "counts": {}, "error": None,
+            "started_at": _now_iso(), "updated_at": _now_iso(), "ended_at": None,
+        })
+
+        loop = _asyncio.new_event_loop()
+        try:
+            result = loop.run_until_complete(
+                _perform_sync_persistence(user_doc, [], [], 0, 0, "Sent", stub_job_id)
+            )
+        finally:
+            # Don't close loop yet - Motor client is bound to it; close only at process end.
+            pass
+
+        # 2 threads (one per subject/contact), 1 company (acme.com)
+        assert result["threads"] == 2, f"expected 2 threads, got {result['threads']}"
+        assert result["companies"] == 1, f"expected 1 company, got {result['companies']}"
+        # inbox/outbox/new are computed from passed-in lists (which are empty) — that's fine,
+        # the streaming path overrides them in _run_sync_job using counters.
+        assert result["inbox"] == 0
+        assert result["outbox"] == 0
+        assert result["new"] == 0
+
+        # Threads correctly persisted in mongo
+        threads = list(mongo.threads.find({"user_id": uid}, {"_id": 0}))
+        assert len(threads) == 2
+        subjects = sorted(t["subject"] for t in threads)
+        assert subjects == ["Invoice #42", "Project kickoff"]
+        # Each thread has 2 messages with has_inbound and has_outbound true
+        for t in threads:
+            assert t["message_count"] == 2
+            assert t["has_inbound"] is True
+            assert t["has_outbound"] is True
+
+        # Company persisted, contains 2 contacts
+        companies = list(mongo.companies.find({"user_id": uid}, {"_id": 0}))
+        assert len(companies) == 1
+        c = companies[0]
+        assert c["domain"] == "acme.com"
+        contact_emails = sorted(ct["email"] for ct in c["contacts"])
+        assert contact_emails == ["alice@acme.com", "bob@acme.com"]
+        assert c["email_count"] == 4  # 4 emails contribute
+
+        # user.display_name was updated from outbox emails (we set from_name='Test User')
+        u = mongo.users.find_one({"id": uid})
+        assert u.get("display_name") == "Test User"
+
+        # --- Now exercise the read APIs (the regression surface) ---
+        h = {"Authorization": f"Bearer {user_with_creds['token']}"}
+
+        # /api/threads
+        r = requests.get(f"{API}/threads", headers=h, timeout=15)
+        assert r.status_code == 200
+        api_threads = r.json()
+        assert isinstance(api_threads, list)
+        assert len(api_threads) == 2
+
+        # /api/companies
+        r2 = requests.get(f"{API}/companies", headers=h, timeout=15)
+        assert r2.status_code == 200
+        api_comps = r2.json()
+        assert isinstance(api_comps, list)
+        assert any(c.get("domain") == "acme.com" for c in api_comps)
+
+        # /api/stats reflects 4 emails: 2 inbox + 2 outbox + 2 threads
+        r3 = requests.get(f"{API}/stats", headers=h, timeout=15)
+        assert r3.status_code == 200
+        stats = r3.json()
+        assert stats["total_emails"] == 4
+        assert stats["inbox"] == 2
+        assert stats["outbox"] == 2
+        assert stats["threads"] == 2
+
+        # /api/style still returns an object (uses db.emails outbox)
+        r4 = requests.get(f"{API}/style", headers=h, timeout=15)
+        assert r4.status_code == 200
+        assert isinstance(r4.json(), dict)
+
+        # /api/drafts/generate: the thread is found (no 404). LLM may or may not succeed.
+        a_thread = api_threads[0]
+        r5 = requests.post(f"{API}/drafts/generate", headers=h,
+                           json={"thread_id": a_thread["id"]}, timeout=60)
+        assert r5.status_code != 404, \
+            f"thread lookup broken: got 404 for valid thread, body={r5.text[:200]}"
+
+    def test_threads_api_returns_rebuilt_threads(self, mongo, user_with_creds):
+        """Smoke: /api/threads works after seed -> manual rebuild via direct mongo writes.
+        We rebuild threads directly in mongo (avoiding asyncio.run on Motor) and confirm
+        the read endpoint returns them."""
+        uid = user_with_creds["id"]
+        # Insert a thread directly
+        tid = str(uuid.uuid4())
+        mongo.threads.insert_one({
+            "id": tid, "user_id": uid,
+            "subject": "Smoke thread", "other_party_addr": "x@acme.com",
+            "other_party_name": "X", "messages": [],
+            "last_at": _now_iso(), "language": "en",
+            "has_inbound": True, "has_outbound": False,
+            "message_count": 0, "last_snippet": "", "last_direction": "inbox",
+        })
+        r = requests.get(f"{API}/threads",
+                         headers={"Authorization": f"Bearer {user_with_creds['token']}"},
+                         timeout=15)
+        assert r.status_code == 200
+        assert any(t["id"] == tid for t in r.json())
 
 
 # ----------- Startup recovery: orphaned jobs reset to 'error' -----------

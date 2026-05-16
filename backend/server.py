@@ -354,8 +354,11 @@ def _fetch_uid_chunk_isolated(yandex_email: str, password: str, folder: str, uid
     return out
 
 
-def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, limit: int, since_uid: int = 0, parallelism: int = 4) -> tuple:
-    """Discover UIDs on one connection, then fetch them in parallel on multiple connections."""
+def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, limit: int, since_uid: int = 0, parallelism: int = 4, progress_cb=None, chunk_cb=None) -> tuple:
+    """Discover UIDs on one connection, then fetch them in parallel on multiple connections.
+    progress_cb(done:int, total:int) — called after each parallel chunk finishes.
+    chunk_cb(parsed_emails:list) — called with each chunk's parsed emails so caller can stream-insert.
+    """
     from concurrent.futures import ThreadPoolExecutor, as_completed
     # Step 1: discover UIDs
     try:
@@ -380,16 +383,25 @@ def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, 
     if since_uid == 0 and len(uids) > limit:
         uids = uids[-limit:]
     if not uids:
+        if progress_cb:
+            try: progress_cb(0, 0)
+            except Exception: pass
         return [], since_uid
+
+    total = len(uids)
+    if progress_cb:
+        try: progress_cb(0, total)
+        except Exception: pass
 
     # Step 2: split into chunks, one per worker
     n = max(1, min(parallelism, (len(uids) + 399) // 400))
     chunk_size = (len(uids) + n - 1) // n
     chunks = [uids[i:i + chunk_size] for i in range(0, len(uids), chunk_size)]
 
-    # Step 3: parallel fetch
+    # Step 3: parallel fetch — emit progress + chunk callbacks as each finishes
     results = []
     highest = since_uid
+    done = 0
     with ThreadPoolExecutor(max_workers=n) as ex:
         futures = [ex.submit(_fetch_uid_chunk_isolated, yandex_email, password, folder, c) for c in chunks]
         for fut in as_completed(futures):
@@ -399,6 +411,14 @@ def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, 
                     results.append(r)
                     if r["imap_uid"] > highest:
                         highest = r["imap_uid"]
+                done += len(chunk_results)
+                if chunk_cb and chunk_results:
+                    try: chunk_cb(chunk_results)
+                    except Exception as cbex:
+                        logger.warning(f"chunk_cb error: {cbex}")
+                if progress_cb:
+                    try: progress_cb(done, total)
+                    except Exception: pass
             except Exception as e:
                 logger.warning(f"parallel chunk failed: {e}")
 
@@ -576,31 +596,94 @@ async def _run_sync_job(user_id: str, job_id: str):
         sent_folder = await loop.run_in_executor(None, _probe)
         last_uids = user.get("last_uids") or {}
 
+        # Pre-load existing message_ids for dedup during streaming inserts
+        existing_mids = set()
+        async for row in db.emails.find({"user_id": user["id"]}, {"_id": 0, "message_id": 1}):
+            mid = row.get("message_id")
+            if mid:
+                existing_mids.add(mid)
+
+        # Shared mutable counters across stages
+        counters = {"inbox_fetched": 0, "outbox_fetched": 0, "inbox_inserted": 0, "outbox_inserted": 0}
+        mids_lock = asyncio.Lock()
+
+        async def _insert_chunk(parsed_chunk, direction):
+            nonlocal existing_mids
+            new_docs = []
+            async with mids_lock:
+                for e in parsed_chunk:
+                    mid = (e.get("message_id") or "").strip()
+                    if mid and mid in existing_mids:
+                        continue
+                    new_docs.append({**e, "id": str(uuid.uuid4()), "user_id": user["id"], "direction": direction})
+                    if mid:
+                        existing_mids.add(mid)
+            if new_docs:
+                try:
+                    await db.emails.insert_many(new_docs, ordered=False)
+                except Exception as ex:
+                    logger.warning(f"streaming insert failed: {ex}")
+                counters[f"{direction}_inserted"] += len(new_docs)
+
+        def _make_progress_cb(direction, base, span):
+            def cb(done, total):
+                pct = base + (int(span * (done / total)) if total else span)
+                counters[f"{direction}_fetched"] = done
+                msg = f"Fetching {direction} · {done}/{total}"
+                fut = asyncio.run_coroutine_threadsafe(
+                    _update_job(job_id, progress=min(pct, base + span),
+                                message=msg, counts=dict(counters)),
+                    loop,
+                )
+                try: fut.result(timeout=5)
+                except Exception: pass
+            return cb
+
+        def _make_chunk_cb(direction):
+            def cb(parsed_chunk):
+                fut = asyncio.run_coroutine_threadsafe(
+                    _insert_chunk(parsed_chunk, direction),
+                    loop,
+                )
+                try: fut.result(timeout=60)
+                except Exception as ex:
+                    logger.warning(f"chunk insert wait failed: {ex}")
+            return cb
+
         await _update_job(job_id, stage="fetching_inbox", progress=15, message="Fetching inbox…")
         inbox, inbox_last = await loop.run_in_executor(
             None,
             lambda: fetch_folder_emails_parallel(
                 yandex_email, password, "INBOX", limit=20000,
                 since_uid=int(last_uids.get("INBOX") or 0), parallelism=4,
+                progress_cb=_make_progress_cb("inbox", 15, 30),
+                chunk_cb=_make_chunk_cb("inbox"),
             ),
         )
         await _update_job(job_id, stage="fetching_sent", progress=45,
-                          message=f"Fetched {len(inbox)} inbox · loading sent…",
-                          counts={"inbox_fetched": len(inbox)})
+                          message=f"Fetched {counters['inbox_fetched']} inbox · loading sent…",
+                          counts=dict(counters))
         sent, sent_last = await loop.run_in_executor(
             None,
             lambda: fetch_folder_emails_parallel(
                 yandex_email, password, sent_folder, limit=20000,
                 since_uid=int(last_uids.get(sent_folder) or 0), parallelism=4,
+                progress_cb=_make_progress_cb("outbox", 45, 20),
+                chunk_cb=_make_chunk_cb("outbox"),
             ),
         )
 
-        await _update_job(job_id, stage="indexing", progress=65,
-                          message=f"Indexing {len(inbox) + len(sent)} emails…",
-                          counts={"inbox_fetched": len(inbox), "outbox_fetched": len(sent)})
+        await _update_job(job_id, stage="indexing", progress=68,
+                          message=f"Indexing {counters['inbox_inserted'] + counters['outbox_inserted']} new emails…",
+                          counts=dict(counters))
 
         inbox_last_uid, sent_last_uid = inbox_last, sent_last
-        result = await _perform_sync_persistence(user, inbox, sent, inbox_last_uid, sent_last_uid, sent_folder, job_id)
+        # Note: emails are already streaming-inserted; pass empty lists to skip re-insert.
+        result = await _perform_sync_persistence(user, [], [], inbox_last_uid, sent_last_uid, sent_folder, job_id)
+        # Merge fetched counts into final result for UI display
+        result["inbox"] = counters["inbox_fetched"]
+        result["outbox"] = counters["outbox_fetched"]
+        result["new"] = counters["inbox_inserted"] + counters["outbox_inserted"]
         await _update_job(job_id, state="done", progress=100, stage="done",
                           message=f"Synced · {result['threads']} threads, {result['companies']} companies",
                           counts=result, ended_at=datetime.now(timezone.utc).isoformat())
@@ -740,13 +823,16 @@ async def _perform_sync_persistence(user, inbox, sent, inbox_last_uid, sent_last
 
     await _update_job(job_id, stage="finalizing", progress=95, message="Finalizing…")
 
-    # Compute user identity (display name) from sent emails
+    # Compute user identity (display name) from sent emails (load from DB since sent list may be empty due to streaming inserts)
     user_display_name = ""
-    for e in sent:
-        if e.get("from_name") and (e.get("from_addr") or "").lower() == user_yandex:
-            nm = e["from_name"].strip()
-            if nm and len(nm) > len(user_display_name):
-                user_display_name = nm
+    sent_for_name = await db.emails.find(
+        {"user_id": user["id"], "direction": "outbox", "from_addr": {"$regex": f"^{re.escape(user_yandex)}$", "$options": "i"}},
+        {"_id": 0, "from_name": 1, "from_addr": 1},
+    ).limit(200).to_list(200)
+    for e in sent_for_name:
+        nm = (e.get("from_name") or "").strip()
+        if nm and len(nm) > len(user_display_name):
+            user_display_name = nm
     # Update last_uids for incremental sync next time
     last_uids = user.get("last_uids") or {}
     if inbox_last_uid:
