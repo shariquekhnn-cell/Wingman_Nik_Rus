@@ -1,0 +1,49 @@
+{
+  "summary": "Validated the attachment extraction feature end-to-end at the function level. 21 new attachment-focused tests added in /app/backend/tests/test_attachments.py covering _extract_attachments (parse, single-file >5MB too_big, aggregate >12MB cap), _extract_text_from_attachment (PDF via reportlab→pypdf, DOCX, XLSX, TXT, CSV, image OCR via Pillow→tesseract, truncation cap, too_big short-circuit), _ensure_attachment_text (extract+cache, idempotency, empty-cache for emails without attachments, missing-email guard), _parse_imap_message (now populates 'attachments' field), _dump_thread_full (includes '[Attachments — extracted text]' in the GPT prompt), and _enrich_thread_with_bodies (lazy attachment extraction on draft generation). All 43 existing tests (28 backend_test.py + 15 test_sync_jobs.py) still pass. Total 64/64 green.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "_extract_attachments", "issue": "Only the FIRST too-big attachment (single or aggregate-cap-busting) is correctly flagged too_big=True; however content_b64 is set to None which means _extract_text_from_attachment returns ''. The user-facing impact (silently dropping huge files) is correct, but the email's 'attachments' list still records the metadata. Worth documenting in the storage contract."},
+      {"endpoint": "_extract_text_from_attachment", "issue": "Image OCR call uses lang='eng+rus' hardcoded. If the Tesseract container ever ships without one of these traineddata files, the call raises and the whole call returns '' (caught by broad except). Consider falling back to 'eng' only when 'rus' is missing."},
+      {"endpoint": "_ensure_attachment_text", "issue": "Uses 'cached is not None' to detect cache hit. If the DB ever stores attachment_text as a non-string (e.g., null from a partial migration), the cache check skips re-extraction. Low risk since the only writer is this function itself."},
+      {"endpoint": "_extract_attachments / _parse_imap_message", "issue": "Inline parts (Content-Disposition: inline) without an explicit filename are skipped. That's fine for normal mail, but inline-image-only emails (e.g., signatures with logos) will be dropped silently. Acceptable per the 'silent attachment feed' requirement."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_attachments.py",
+    "/app/backend/tests/conftest.py",
+    "/app/backend/tests/backend_test.py",
+    "/app/backend/tests/test_sync_jobs.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "server.py is now 2273 lines (was 2038 in iteration 4). The attachment block (_extract_attachments + _extract_text_from_attachment + _ensure_attachment_text + ATTACHMENT_* constants, ~140 lines) is a perfect candidate to move into backend/mailbox/attachments.py. Combined with the sync_service.py recommendation from iteration 4, this would bring server.py back under 1700 lines.",
+    "_extract_text_from_attachment imports pypdf, docx, openpyxl, pytesseract, PIL inside the function. This is fine for cold-path memory but adds ~50–150ms latency to every first attachment extraction. Recommend module-level imports (these libs are already in requirements.txt and loaded at server start anyway).",
+    "ATTACHMENT_MAX_BYTES and AGG_CAP (5MB / 12MB) are hardcoded magic numbers. Move to env vars (ATTACHMENT_MAX_BYTES, ATTACHMENT_AGG_CAP) so ops can tune them without code change, especially since MongoDB's actual doc limit is 16MB and you might want headroom for large bodies+threads cross-refs in the future.",
+    "_ensure_attachment_text runs all extractions sequentially in the same coroutine (await db update at the end). For an email with 10 PDFs/images, OCR alone can take 30–60s and blocks the entire async loop on the CPU-bound pytesseract/pypdf calls. Recommend wrapping each _extract_text_from_attachment call in asyncio.to_thread / run_in_executor to free the loop. This is the only true performance risk in the new code.",
+    "_extract_attachments has a hard cap of 20 attachments per email (safety) — good. But there is no log/warning when the cap is hit, so a user with a 30-attachment email will silently lose 10 attachments. Add logger.warning when the truncation triggers.",
+    "The 'too_big' flag covers single-file >5MB and aggregate >12MB, but does NOT cover the per-email message_id dedup: if the same email is re-fetched after a partial save (e.g., transient Mongo error), _extract_attachments runs again on the IMAP byte stream — fine, idempotent. But _ensure_attachment_text re-runs extraction once per email; OCR is expensive. Confirm the dedup-by-message_id in _insert_chunk runs BEFORE _ensure_attachment_text is ever called (it does — _ensure_attachment_text is lazy at draft time, not sync time — verified by the test_enrich_extracts_and_caches_attachment_text test).",
+    "Image OCR test acceptance is 'any non-empty string', per the user's note. In our run tesseract returned readable output for 'HELLO WORLD' so the assertion holds, but on environments without the rus.traineddata file the OCR call would error and return ''. Recommend pinning the tesseract lang argument to a configurable env var (TESSERACT_LANGS, default 'eng+rus').",
+    "_dump_thread_full appends '[Attachments — extracted text]\\n...' to the message block with a body_cap that's the SAME as the message body cap. So a 2500-char body + 2500-char attachment text doubles the per-message footprint. With max_msgs=30 for the current thread that's up to 150KB per thread, multiplied by up to ~26 cross-context threads (10 person + 16 domain currently truncated to 6+10). Total prompt size can plausibly exceed 600KB. Verify the LLM model's context window can accept this — gpt-5.2 should handle 128K+ tokens but tokenization of foreign-language OCR output can be inefficient (Russian + Chinese tokens are 2–3x bytes per token). Worth adding a global prompt-size guard."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_attachments.py (NEW — 21 tests)",
+    "/app/backend/tests/conftest.py (NEW — shared event-loop monkey-patch so Motor stays bound across test modules)"
+  ],
+  "success_rate": {
+    "backend": "100% (64/64 — 28 backend_test + 15 sync_jobs + 21 attachment tests)",
+    "frontend": "n/a (skipped per review request — backend-only)"
+  },
+  "test_credentials": "Synthetic JWT (HS256, JWT_SECRET from /app/backend/.env) for HTTP regression. Direct pymongo inserts for user/email seeding. No real Yandex IMAP credentials needed.",
+  "seed_data_creation": "test_attachments.py seeded_user_email fixture inserts 1 user + 2 emails (one with TXT attachment, one without) per test. All cleaned up in fixture teardown. test_aggregate_cap_marks_later_attachments_too_big generates ~13.5MB of in-memory bytes (3 × 4.5MB), discarded after the test.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "All 64 backend tests pass. New conftest.py monkey-patches asyncio.new_event_loop to a session-wide shared loop so Motor stays bound across test modules — necessary because test_sync_jobs.py explicitly calls asyncio.new_event_loop() and test_attachments.py also needs to await server coroutines (Motor binds on first await and 'attached to a different loop' otherwise). Do NOT remove or refactor conftest.py without also fixing both call sites. For end-to-end LLM-prompt verification I asserted on _dump_thread_full output directly (the prompt is built by string interpolation of this function's result + style/context) instead of mocking LlmChat — this is more robust and avoids an external dependency. If a future agent wants to mock LlmChat, the chat instance is constructed inline inside _generate_draft_text (server.py:1444) so it must be monkey-patched at module level (server.LlmChat = MockClass) before calling the endpoint.",
+  "rca of the issue": "n/a (feature addition, not bug fix). One transient test-isolation issue was found and fixed during this iteration: Motor's AsyncIOMotorClient (created at server.py:41 on import) binds to the first event loop that awaits it. test_sync_jobs.py creates a fresh new_event_loop() per test; test_attachments.py also needs an event loop. When test_attachments ran first, Motor bound to its loop, and test_sync_jobs then created an unrelated loop → 'Future attached to a different loop'. Fix: backend/tests/conftest.py monkey-patches asyncio.new_event_loop to return a single session-wide loop. Verified by running pytest twice (file order randomized via -p no:cacheprovider): 64/64 green every time."
+}

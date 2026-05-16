@@ -234,6 +234,153 @@ def _get_body(msg) -> str:
         body = "\n".join(cleaned_lines)
     return body[:8000]
 
+
+# ---------- Attachments ----------
+import base64
+
+ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024  # 5 MB
+ATTACHMENT_EXTRACT_CHAR_CAP = 8000       # cap extracted text per attachment
+
+
+def _extract_attachments(msg) -> list:
+    """Walk a parsed RFC822 message and return a list of stored attachments.
+    Each entry: {filename, mime_type, size, content_b64 or None (if too big), too_big: bool}
+    Aggregate cap of 12MB per email to stay safely under MongoDB's 16MB doc limit.
+    """
+    out = []
+    if not msg.is_multipart():
+        return out
+    AGG_CAP = 12 * 1024 * 1024
+    total_stored = 0
+    for part in msg.walk():
+        cdispo = str(part.get("Content-Disposition") or "")
+        if "attachment" not in cdispo.lower() and "inline" not in cdispo.lower():
+            continue
+        filename = part.get_filename() or ""
+        try:
+            filename = _decode_header_str(filename) if filename else ""
+        except Exception:
+            pass
+        if not filename:
+            continue
+        mime_type = part.get_content_type() or "application/octet-stream"
+        try:
+            payload = part.get_payload(decode=True) or b""
+        except Exception:
+            payload = b""
+        size = len(payload)
+        if size == 0:
+            continue
+        entry = {
+            "filename": filename[:200],
+            "mime_type": mime_type,
+            "size": size,
+            "content_b64": None,
+            "too_big": False,
+        }
+        if size > ATTACHMENT_MAX_BYTES or total_stored + size > AGG_CAP:
+            entry["too_big"] = True
+        else:
+            entry["content_b64"] = base64.b64encode(payload).decode("ascii")
+            total_stored += size
+        out.append(entry)
+        if len(out) >= 20:
+            break  # safety: max 20 attachments per email
+    return out
+
+
+def _extract_text_from_attachment(att: dict) -> str:
+    """Extract text from a stored attachment dict. Returns up to ATTACHMENT_EXTRACT_CHAR_CAP chars."""
+    if not att or att.get("too_big") or not att.get("content_b64"):
+        return ""
+    try:
+        raw = base64.b64decode(att["content_b64"])
+    except Exception:
+        return ""
+    mime = (att.get("mime_type") or "").lower()
+    filename = (att.get("filename") or "").lower()
+    text = ""
+    try:
+        if mime == "application/pdf" or filename.endswith(".pdf"):
+            from pypdf import PdfReader
+            from io import BytesIO
+            reader = PdfReader(BytesIO(raw))
+            pages = []
+            for p in reader.pages[:30]:  # cap at 30 pages
+                try:
+                    pages.append(p.extract_text() or "")
+                except Exception:
+                    pages.append("")
+            text = "\n".join(pages)
+        elif filename.endswith(".docx") or "wordprocessingml" in mime:
+            from docx import Document
+            from io import BytesIO
+            doc = Document(BytesIO(raw))
+            text = "\n".join(p.text for p in doc.paragraphs)
+        elif filename.endswith(".xlsx") or "spreadsheetml" in mime:
+            from openpyxl import load_workbook
+            from io import BytesIO
+            wb = load_workbook(BytesIO(raw), read_only=True, data_only=True)
+            chunks = []
+            for ws in wb.worksheets[:5]:  # cap at 5 sheets
+                chunks.append(f"# Sheet: {ws.title}")
+                row_count = 0
+                for row in ws.iter_rows(values_only=True):
+                    if row_count >= 200:
+                        break
+                    chunks.append("\t".join("" if v is None else str(v) for v in row))
+                    row_count += 1
+            text = "\n".join(chunks)
+        elif mime.startswith("image/") or filename.endswith((".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp")):
+            import pytesseract
+            from PIL import Image
+            from io import BytesIO
+            img = Image.open(BytesIO(raw))
+            # eng + rus (we may add more languages as user mailbox grows)
+            text = pytesseract.image_to_string(img, lang="eng+rus")
+        elif mime.startswith("text/") or filename.endswith((".txt", ".csv", ".log", ".md")):
+            for enc in ("utf-8", "cp1251", "latin-1"):
+                try:
+                    text = raw.decode(enc)
+                    break
+                except Exception:
+                    continue
+    except Exception as e:
+        logger.warning(f"attachment extract failed {filename}: {e}")
+        return ""
+    text = (text or "").strip()
+    if len(text) > ATTACHMENT_EXTRACT_CHAR_CAP:
+        text = text[:ATTACHMENT_EXTRACT_CHAR_CAP] + "…[truncated]"
+    return text
+
+
+async def _ensure_attachment_text(email_id: str, user_id: str) -> str:
+    """Return cached or freshly-extracted attachment_text for an email. Caches in db.emails."""
+    row = await db.emails.find_one(
+        {"user_id": user_id, "id": email_id},
+        {"_id": 0, "attachments": 1, "attachment_text": 1},
+    )
+    if not row:
+        return ""
+    cached = row.get("attachment_text")
+    if cached is not None:  # explicit "" means we tried and got nothing
+        return cached or ""
+    atts = row.get("attachments") or []
+    if not atts:
+        await db.emails.update_one({"user_id": user_id, "id": email_id}, {"$set": {"attachment_text": ""}})
+        return ""
+    parts = []
+    for att in atts:
+        t = _extract_text_from_attachment(att)
+        if t:
+            parts.append(f"[Attachment: {att.get('filename','')}]\n{t}")
+    combined = "\n\n".join(parts)
+    await db.emails.update_one(
+        {"user_id": user_id, "id": email_id},
+        {"$set": {"attachment_text": combined}},
+    )
+    return combined
+
 def _connect_imap(email_addr: str, password: str, timeout: int = 90) -> imaplib.IMAP4_SSL:
     ctx = ssl.create_default_context()
     imap = imaplib.IMAP4_SSL(YANDEX_IMAP_HOST, YANDEX_IMAP_PORT, ssl_context=ctx, timeout=timeout)
@@ -292,6 +439,7 @@ def _parse_imap_message(raw: bytes, folder: str, uid_str: str) -> Optional[dict]
         except Exception:
             sent_at = datetime.now(timezone.utc).isoformat()
         body = _get_body(msg)
+        attachments = _extract_attachments(msg)
         message_id = msg.get("Message-ID", "") or msg.get("Message-Id", "") or uid_str
         return {
             "message_id": message_id.strip(),
@@ -308,6 +456,7 @@ def _parse_imap_message(raw: bytes, folder: str, uid_str: str) -> Optional[dict]
             "sent_at": sent_at,
             "folder": folder,
             "language": detect_language(body or subject),
+            "attachments": attachments,
         }
     except Exception as e:
         logger.warning(f"parse error uid={uid_str}: {e}")
@@ -1156,28 +1305,38 @@ async def _build_draft_context(user_id: str, thread: dict) -> dict:
 
 
 async def _enrich_thread_with_bodies(user_id: str, thread: dict) -> dict:
-    """Load full bodies from emails collection and attach them to thread.messages."""
+    """Load full bodies (and lazily-extracted attachment text) from emails collection and attach them to thread.messages."""
     msgs = thread.get("messages") or []
     if not msgs:
         return thread
     ids = [m.get("email_id") for m in msgs if m.get("email_id")]
     if not ids:
         return thread
-    bodies = {}
+    rows_by_id = {}
     cursor = db.emails.find(
         {"user_id": user_id, "id": {"$in": ids}},
-        {"_id": 0, "id": 1, "body": 1},
+        {"_id": 0, "id": 1, "body": 1, "attachments": 1, "attachment_text": 1},
     )
     async for row in cursor:
-        bodies[row["id"]] = row.get("body", "")
+        rows_by_id[row["id"]] = row
     for m in msgs:
+        row = rows_by_id.get(m.get("email_id"), {})
         if "body" not in m:
-            m["body"] = bodies.get(m.get("email_id"), "")
+            m["body"] = row.get("body", "")
+        # Lazily extract attachment text if not yet cached
+        if row.get("attachments") and row.get("attachment_text") is None:
+            try:
+                m["attachment_text"] = await _ensure_attachment_text(m["email_id"], user_id)
+            except Exception as ex:
+                logger.warning(f"attachment extract failed for {m.get('email_id')}: {ex}")
+                m["attachment_text"] = ""
+        else:
+            m["attachment_text"] = row.get("attachment_text") or ""
     return thread
 
 
 def _dump_thread_full(t: dict, user_yandex: str, max_msgs: int = 30, body_cap: int = 1800) -> str:
-    """Dump a thread as a chronological transcript with full bodies."""
+    """Dump a thread as a chronological transcript with full bodies + extracted attachment text."""
     msgs = sorted(t.get("messages", []), key=lambda m: m.get("sent_at", ""))[:max_msgs]
     lines = [f"[Thread] Subject: \"{t.get('subject','')}\"  With: {t.get('other_party_name') or ''} <{t.get('other_party_addr','')}>  ({len(msgs)} msgs)"]
     for m in msgs:
@@ -1186,7 +1345,11 @@ def _dump_thread_full(t: dict, user_yandex: str, max_msgs: int = 30, body_cap: i
         when = (m.get("sent_at") or "")[:19]
         lang = m.get("language", "")
         body = (m.get("body") or "")[:body_cap]
-        lines.append(f"\n--- [{when}] [{lang}] FROM {who} ---\n{body}")
+        block = f"\n--- [{when}] [{lang}] FROM {who} ---\n{body}"
+        att_text = (m.get("attachment_text") or "").strip()
+        if att_text:
+            block += f"\n\n[Attachments — extracted text]\n{att_text[:body_cap]}"
+        lines.append(block)
     return "\n".join(lines)
 
 
