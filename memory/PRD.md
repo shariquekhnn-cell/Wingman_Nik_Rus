@@ -44,6 +44,7 @@ Build a complete dashboard that:
 - ✅ README.md — full Windows + Mac beginner step-by-step
 - ✅ 28/28 backend tests passing (iteration 2)
 - ✅ **2026-02 — Background sync job + polling** — `/api/mailbox/sync` no longer blocks the HTTP connection; it queues an async task and returns a `job_id` immediately. New endpoints `GET /api/mailbox/sync/status/{job_id}` and `GET /api/mailbox/sync/active` let the frontend poll every 3s. Dashboard shows a live progress card with percentage + stage message + counts. On page refresh, polling auto-resumes. Backend startup resets orphaned `queued/running` jobs to `error`. **Resolves the 3m48s gateway timeout for 15k+ email mailboxes.** All 41/41 tests pass (13 new + 28 regression).
+- ✅ **2026-02 — Streaming inserts + chunk-level progress** — `fetch_folder_emails_parallel` now accepts `progress_cb(done,total)` and `chunk_cb(parsed_chunk)`. The sync job streams each parallel-fetch chunk directly into `db.emails` via `asyncio.run_coroutine_threadsafe`, and updates job progress after every chunk (e.g. "Fetching inbox · 2400/15000"). **Fixes progress bar freezing at 15% for 5-10 min on large mailboxes.** If the worker dies mid-sync, already-fetched emails are persisted (resume via `last_uids` dedup). 43/43 tests pass.
 
 ## Backlog (deferred)
 ### P1
