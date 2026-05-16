@@ -543,36 +543,75 @@ async def reset_data(data: ResetIn, user=Depends(get_current_user)):
 
 
 # ---------- Mailbox Sync ----------
-@api_router.post("/mailbox/sync")
-async def mailbox_sync(user=Depends(get_current_user)):
-    if not user.get("yandex_password_enc"):
-        raise HTTPException(status_code=400, detail="Yandex not connected. Sign in again.")
-    yandex_email = user["yandex_email"]
-    password = fernet.decrypt(user["yandex_password_enc"].encode()).decode()
+async def _update_job(job_id: str, **fields):
+    fields["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.sync_jobs.update_one({"id": job_id}, {"$set": fields})
 
-    def _sync():
-        # Discover Sent folder name on a quick standalone connection
-        imap_probe = _connect_imap(yandex_email, password)
-        try:
-            sent_folder = _find_sent_folder(imap_probe)
-        finally:
-            try: imap_probe.logout()
-            except Exception: pass
-        last_uids = user.get("last_uids") or {}
-        inbox, inbox_last = fetch_folder_emails_parallel(
-            yandex_email, password, "INBOX", limit=20000,
-            since_uid=int(last_uids.get("INBOX") or 0), parallelism=4,
-        )
-        sent, sent_last = fetch_folder_emails_parallel(
-            yandex_email, password, sent_folder, limit=20000,
-            since_uid=int(last_uids.get(sent_folder) or 0), parallelism=4,
-        )
-        return inbox, sent, inbox_last, sent_last, sent_folder
 
+async def _run_sync_job(user_id: str, job_id: str):
+    """Background task: performs full IMAP sync for a user, with progress updates."""
     try:
-        inbox, sent, inbox_last_uid, sent_last_uid, sent_folder = await asyncio.get_event_loop().run_in_executor(None, _sync)
+        user = await db.users.find_one({"id": user_id}, {"_id": 0})
+        if not user:
+            await _update_job(job_id, state="error", error="User not found")
+            return
+        if not user.get("yandex_password_enc"):
+            await _update_job(job_id, state="error", error="Yandex not connected")
+            return
+
+        yandex_email = user["yandex_email"]
+        password = fernet.decrypt(user["yandex_password_enc"].encode()).decode()
+
+        await _update_job(job_id, state="running", stage="connecting", progress=5, message="Connecting to Yandex…")
+
+        def _probe():
+            imap_probe = _connect_imap(yandex_email, password)
+            try:
+                return _find_sent_folder(imap_probe)
+            finally:
+                try: imap_probe.logout()
+                except Exception: pass
+
+        loop = asyncio.get_event_loop()
+        sent_folder = await loop.run_in_executor(None, _probe)
+        last_uids = user.get("last_uids") or {}
+
+        await _update_job(job_id, stage="fetching_inbox", progress=15, message="Fetching inbox…")
+        inbox, inbox_last = await loop.run_in_executor(
+            None,
+            lambda: fetch_folder_emails_parallel(
+                yandex_email, password, "INBOX", limit=20000,
+                since_uid=int(last_uids.get("INBOX") or 0), parallelism=4,
+            ),
+        )
+        await _update_job(job_id, stage="fetching_sent", progress=45,
+                          message=f"Fetched {len(inbox)} inbox · loading sent…",
+                          counts={"inbox_fetched": len(inbox)})
+        sent, sent_last = await loop.run_in_executor(
+            None,
+            lambda: fetch_folder_emails_parallel(
+                yandex_email, password, sent_folder, limit=20000,
+                since_uid=int(last_uids.get(sent_folder) or 0), parallelism=4,
+            ),
+        )
+
+        await _update_job(job_id, stage="indexing", progress=65,
+                          message=f"Indexing {len(inbox) + len(sent)} emails…",
+                          counts={"inbox_fetched": len(inbox), "outbox_fetched": len(sent)})
+
+        inbox_last_uid, sent_last_uid = inbox_last, sent_last
+        result = await _perform_sync_persistence(user, inbox, sent, inbox_last_uid, sent_last_uid, sent_folder, job_id)
+        await _update_job(job_id, state="done", progress=100, stage="done",
+                          message=f"Synced · {result['threads']} threads, {result['companies']} companies",
+                          counts=result, ended_at=datetime.now(timezone.utc).isoformat())
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Sync failed: {e}")
+        logger.exception(f"sync job {job_id} failed")
+        await _update_job(job_id, state="error", error=str(e)[:500],
+                          ended_at=datetime.now(timezone.utc).isoformat())
+
+
+async def _perform_sync_persistence(user, inbox, sent, inbox_last_uid, sent_last_uid, sent_folder, job_id):
+    """Persist fetched emails, rebuild threads + companies. Returns counts dict."""
 
     user_yandex = (user.get("yandex_email") or "").lower()
 
@@ -594,6 +633,9 @@ async def mailbox_sync(user=Depends(get_current_user)):
             existing_mids.add(mid)
     if new_docs:
         await db.emails.insert_many(new_docs)
+
+    await _update_job(job_id, stage="rebuilding_threads", progress=80,
+                      message=f"Rebuilding threads from {len(new_docs)} new emails…")
 
     # Rebuild threads + companies from full DB
     all_emails = await db.emails.find({"user_id": user["id"]}, {"_id": 0}).sort("sent_at", 1).to_list(20000)
@@ -696,6 +738,8 @@ async def mailbox_sync(user=Depends(get_current_user)):
     if company_docs:
         await db.companies.insert_many(company_docs)
 
+    await _update_job(job_id, stage="finalizing", progress=95, message="Finalizing…")
+
     # Compute user identity (display name) from sent emails
     user_display_name = ""
     for e in sent:
@@ -731,6 +775,68 @@ async def mailbox_sync(user=Depends(get_current_user)):
         "companies": len(company_docs),
         "threads": len(thread_docs),
     }
+
+
+@api_router.post("/mailbox/sync")
+async def mailbox_sync(user=Depends(get_current_user)):
+    """Create or attach to an active background sync job for this user."""
+    if not user.get("yandex_password_enc"):
+        raise HTTPException(status_code=400, detail="Yandex not connected. Sign in again.")
+
+    # If an active job already exists, return it (idempotent) — unless it's stale
+    active = await db.sync_jobs.find_one(
+        {"user_id": user["id"], "state": {"$in": ["queued", "running"]}},
+        {"_id": 0},
+    )
+    if active:
+        try:
+            last_update = datetime.fromisoformat(active.get("updated_at") or active.get("started_at"))
+        except Exception:
+            last_update = datetime.now(timezone.utc)
+        if (datetime.now(timezone.utc) - last_update).total_seconds() < 300:
+            return active
+        # Stale job — mark as error and start a fresh one
+        await _update_job(active["id"], state="error", error="Job stalled (no progress for 5 minutes)",
+                          ended_at=datetime.now(timezone.utc).isoformat())
+
+    job_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+    job_doc = {
+        "id": job_id,
+        "user_id": user["id"],
+        "state": "queued",
+        "progress": 0,
+        "stage": "queued",
+        "message": "Queued…",
+        "counts": {},
+        "error": None,
+        "started_at": now,
+        "updated_at": now,
+        "ended_at": None,
+    }
+    await db.sync_jobs.insert_one(job_doc)
+    asyncio.create_task(_run_sync_job(user["id"], job_id))
+    job_doc.pop("_id", None)
+    return job_doc
+
+
+@api_router.get("/mailbox/sync/status/{job_id}")
+async def mailbox_sync_status(job_id: str, user=Depends(get_current_user)):
+    job = await db.sync_jobs.find_one({"id": job_id, "user_id": user["id"]}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Sync job not found")
+    return job
+
+
+@api_router.get("/mailbox/sync/active")
+async def mailbox_sync_active(user=Depends(get_current_user)):
+    """Returns the latest active sync job (if any) so the UI can resume after refresh."""
+    job = await db.sync_jobs.find_one(
+        {"user_id": user["id"], "state": {"$in": ["queued", "running"]}},
+        {"_id": 0},
+        sort=[("started_at", -1)],
+    )
+    return job or {}
 
 
 # ---------- Threads ----------
@@ -1826,6 +1932,17 @@ async def create_indexes():
         await db.drafts.create_index([("user_id", 1), ("id", 1)])
         await db.campaigns.create_index([("user_id", 1), ("created_at", -1)])
         await db.companies.create_index([("user_id", 1), ("email_count", -1)])
+        await db.sync_jobs.create_index([("user_id", 1), ("started_at", -1)])
+        await db.sync_jobs.create_index([("id", 1)], unique=True)
+        # Reset orphaned sync jobs from any previous backend restart
+        await db.sync_jobs.update_many(
+            {"state": {"$in": ["queued", "running"]}},
+            {"$set": {
+                "state": "error",
+                "error": "Backend restarted before sync finished",
+                "ended_at": datetime.now(timezone.utc).isoformat(),
+            }},
+        )
         # Clean up legacy null yandex_email rows then create non-unique index
         await db.users.delete_many({"yandex_email": None})
         await db.users.create_index([("yandex_email", 1)])

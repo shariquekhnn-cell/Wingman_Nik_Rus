@@ -1,0 +1,46 @@
+{
+  "summary": "Tested the new sync-job + polling pattern end-to-end. 13/13 new backend tests pass in /app/backend/tests/test_sync_jobs.py and 28/28 regression tests still pass in backend_test.py. Frontend Dashboard correctly resumes polling on initial page load from /api/mailbox/sync/active, renders the progress card with all required data-testids (sync-mailbox-button, sync-progress-card, sync-progress-bar, sync-progress-percent, sync-progress-message), updates the percent + bar live as the job advances, and auto-dismisses the card ~2.5s after the job becomes 'done' with a 'Synced N emails → T threads, C companies' toast. Idempotency (POST returns same active job id), 400-when-not-connected, 404 for unknown job_id, scoping (other user's job → 404), startup-recovery (orphaned running jobs reset to error after sudo supervisorctl restart backend) all verified.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/mailbox/sync", "issue": "Idempotency check inspects only the user's queued/running job; if updated_at is malformed/missing it defaults to NOW so a truly stalled job is treated as fresh. Edge case, unlikely with current code path which always writes updated_at on insert."},
+      {"endpoint": "POST /api/mailbox/sync", "issue": "Stale-job threshold is hardcoded at 300s. For very large mailboxes a per-stage progress write may exceed 5min between updates; consider widening or making it env-configurable."},
+      {"endpoint": "GET /api/mailbox/sync/active", "issue": "Returns {} (empty object) instead of null when no active job - frontend handles this with `data.id` check, but worth documenting. Spec accepts {} so this is fine."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Dashboard / progress card", "issues": ["Progress card has no visible cancel button. If a sync goes wrong the user has no UI affordance to abort - only a 5-min stale timeout will recover. Consider adding a cancel control that marks the job state=error."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_sync_jobs.py",
+    "/app/backend/tests/backend_test.py",
+    "/app/test_reports/pytest/sync_jobs_results.xml",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "_run_sync_job is fire-and-forget via asyncio.create_task on the event loop running uvicorn - if the worker process is killed mid-sync, the job is left running in Mongo and only recovered on the NEXT backend startup via the bulk update_many. This works but means rolling deploys can pile up multiple zombie jobs if the bulk reset runs before all workers finish. Consider a heartbeat-based reaper instead of one-shot startup cleanup.",
+    "The 5-minute 'stalled' threshold for the idempotency check (server.py:796) is hardcoded; for 15k-email mailboxes a single IMAP fetch batch can exceed 5 minutes between progress updates, especially during the indexing/persistence stage. Recommend ensuring _update_job is called at least every minute (currently progress updates only happen at stage boundaries 5/15/45/65/80/95/100).",
+    "_perform_sync_persistence still does delete + reinsert (raised in iteration 2). Upsert by (user_id, message_id) would keep thread_ids stable across resyncs - critical because drafts.thread_id is a hard reference.",
+    "POST /api/mailbox/sync responds with the job document directly (no envelope). That's fine, but documenting that the same 200 status is used for both 'created' and 'attached to existing' makes it impossible for clients to know which case happened. Consider HTTP 202 Accepted with a header X-Sync-Job-State.",
+    "Startup recovery uses update_many({state: queued|running} -> error). In a multi-replica deployment this races: every replica will run the reset on boot, but that's idempotent so OK. However, if a replica is mid-sync when another replica boots, the second replica WILL nuke the running job. Recommend filtering by updated_at < now - 60s in the startup reset query.",
+    "server.py is now 1952 lines (was 908 in iteration 2). Modularisation strongly recommended - sync logic alone (_run_sync_job, _perform_sync_persistence, _update_job) is ~200 lines and would live cleanly in mailbox/sync_service.py."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_sync_jobs.py (new)"
+  ],
+  "success_rate": {
+    "backend": "100% (13/13 new + 28/28 regression = 41/41)",
+    "frontend": "100% on tested flows (initial polling resume + live progress + auto-clear)"
+  },
+  "test_credentials": "Synthetic. Inserts a user TEST_NC_*@example.com / TEST_WC_*@example.com directly into mongo.users with yandex_password_enc set to null or 'fake-encrypted-blob', then forges a JWT with PyJWT (HS256, JWT_SECRET from /app/backend/.env, exp +1h). For UI testing the same forging was injected into localStorage.token before navigating to /. All test rows are cleaned up by fixtures or post-test scripts.",
+  "seed_data_creation": "Per-test fixtures create one-or-two TEST users in mongo.users + transient docs in mongo.sync_jobs. All cleaned up in fixture teardown. UI test seed (user 5af6efb5… + job 7793869d…) cleaned up post-run via /tmp cleanup script.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Backend has TWO test files now: /app/backend/tests/backend_test.py (28 tests covering auth + threads + drafts + stats + style + reset + sync-creds-gate) and /app/backend/tests/test_sync_jobs.py (13 tests covering the new background-job pattern incl. supervisorctl restart for startup recovery). Run both with `pytest /app/backend/tests/ -v`. The startup-recovery test takes ~5s because it restarts the backend supervisor. For UI testing of the polling loop without a real Yandex mailbox: insert a user + sync_jobs doc directly, inject the forged JWT into localStorage.token, navigate to /, then mutate the sync_jobs doc to {state:'done',progress:100,counts:{...}} - the frontend polls every 3s so changes propagate within 3s and the card auto-clears 2.5s after completion.",
+  "rca of the issue": "N/A - no bugs found. All acceptance criteria from the review request verified passing."
+}

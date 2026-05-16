@@ -18,6 +18,7 @@ export default function Dashboard() {
   const [stats, setStats] = useState(null);
   const [style, setStyle] = useState(null);
   const [syncing, setSyncing] = useState(false);
+  const [syncJob, setSyncJob] = useState(null); // {id, state, progress, message, counts}
   const [analyzing, setAnalyzing] = useState(false);
 
   const load = async () => {
@@ -27,40 +28,65 @@ export default function Dashboard() {
       setStyle(st.data && Object.keys(st.data).length ? st.data : null);
     } catch {}
   };
-  useEffect(() => { load(); }, []);
+
+  // Poll an active sync job until it terminates
+  const pollJob = async (jobId) => {
+    setSyncing(true);
+    let attempts = 0;
+    const maxAttempts = 600; // ~30 min
+    while (attempts < maxAttempts) {
+      attempts++;
+      try {
+        const { data } = await api.get(`/mailbox/sync/status/${jobId}`);
+        setSyncJob(data);
+        if (data.state === "done") {
+          const c = data.counts || {};
+          toast.success(`Synced ${(c.inbox || 0) + (c.outbox || 0)} emails → ${c.threads || 0} threads, ${c.companies || 0} companies`);
+          await load();
+          break;
+        }
+        if (data.state === "error") {
+          toast.error("Sync failed", { description: data.error || "Unknown error", duration: 10000 });
+          break;
+        }
+      } catch (e) {
+        // transient network — keep polling
+      }
+      await new Promise(r => setTimeout(r, 3000));
+    }
+    setSyncing(false);
+    // Clear job display 2s after completion so user sees the final state briefly
+    setTimeout(() => setSyncJob(null), 2500);
+  };
+
+  useEffect(() => {
+    load();
+    // Resume polling if a sync is already running from a previous session
+    (async () => {
+      try {
+        const { data } = await api.get("/mailbox/sync/active");
+        if (data && data.id) {
+          setSyncJob(data);
+          pollJob(data.id);
+        }
+      } catch {}
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const sync = async () => {
+    if (syncing) return;
     setSyncing(true);
-    const beforeTotal = stats?.total_emails ?? 0;
     try {
-      const { data } = await api.post("/mailbox/sync", null, { timeout: 300000 });
-      toast.success(`Synced ${data.inbox + data.outbox} emails → ${data.threads} threads, ${data.companies} companies`);
-      await load();
+      const { data } = await api.post("/mailbox/sync");
+      setSyncJob(data);
+      toast.message("Sync started — running in the background", { duration: 3000 });
+      pollJob(data.id);
     } catch (e) {
-      const code = e.response?.status;
-      if (code === 502 || code === 504 || e.code === "ECONNABORTED") {
-        toast.message("Sync is taking longer than usual — waiting for it to finish…", { duration: 6000 });
-        let done = false;
-        for (let i = 0; i < 30 && !done; i++) {
-          await new Promise(r => setTimeout(r, 5000));
-          try {
-            const { data } = await api.get("/stats");
-            if ((data.total_emails ?? 0) > beforeTotal) {
-              setStats(data);
-              toast.success(`Sync complete · ${data.total_emails} emails · ${data.threads} threads`);
-              await load();
-              done = true;
-            }
-          } catch {}
-        }
-        if (!done) {
-          toast.error("Sync timed out", { description: "The server may still be processing. Refresh in a minute.", duration: 10000 });
-        }
-      } else {
-        const detail = e.response?.data?.detail || e.message || "Sync failed";
-        toast.error("Sync failed", { description: String(detail).slice(0, 400), duration: 10000 });
-      }
-    } finally { setSyncing(false); }
+      setSyncing(false);
+      const detail = e.response?.data?.detail || e.message || "Sync failed";
+      toast.error("Could not start sync", { description: String(detail).slice(0, 400), duration: 10000 });
+    }
   };
 
   const analyzeStyle = async () => {
@@ -102,6 +128,38 @@ export default function Dashboard() {
         <KPI testid="kpi-drafts" label="Drafts" value={stats?.drafts ?? 0} hint={`${stats?.companies ?? 0} companies`} />
         <KPI testid="kpi-campaigns" label="Campaigns" value={stats?.campaigns ?? 0} />
       </div>
+
+      {syncJob && (
+        <div className="card-swiss mb-6" data-testid="sync-progress-card">
+          <div className="flex items-center justify-between mb-3">
+            <div>
+              <div className="label-cap">Sync in progress</div>
+              <div className="font-display text-lg mt-1" data-testid="sync-progress-message">
+                {syncJob.message || "Working…"}
+              </div>
+            </div>
+            <div className="font-mono text-sm" data-testid="sync-progress-percent">
+              {Math.max(0, Math.min(100, syncJob.progress || 0))}%
+            </div>
+          </div>
+          <div className="h-2 bg-[--bg-tertiary] overflow-hidden">
+            <div
+              className="h-full bg-[--accent-primary] transition-all duration-500"
+              style={{ width: `${Math.max(2, Math.min(100, syncJob.progress || 0))}%` }}
+              data-testid="sync-progress-bar"
+            />
+          </div>
+          {syncJob.counts && (syncJob.counts.inbox_fetched != null || syncJob.counts.outbox_fetched != null) && (
+            <div className="mt-3 text-xs text-[--text-secondary] font-mono">
+              {syncJob.counts.inbox_fetched != null && <span>inbox · {syncJob.counts.inbox_fetched} </span>}
+              {syncJob.counts.outbox_fetched != null && <span>· sent · {syncJob.counts.outbox_fetched}</span>}
+            </div>
+          )}
+          <div className="mt-2 text-xs text-[--text-tertiary]">
+            You can close this tab — sync keeps running in the background.
+          </div>
+        </div>
+      )}
 
       {!stats?.total_emails && null}
 
