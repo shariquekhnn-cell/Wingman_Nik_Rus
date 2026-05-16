@@ -166,3 +166,125 @@ body {
 ::-webkit-scrollbar-track { background: var(--bg-secondary); }
 ::-webkit-scrollbar-thumb { background: var(--text-tertiary); }
 ::-webkit-scrollbar-thumb:hover { background: var(--text-secondary); }
+
+
+/* ---------- Login page animations ---------- */
+@keyframes wm-fade-up {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@keyframes wm-fade-up-soft {
+  from { opacity: 0; transform: translateY(10px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@keyframes wm-dot-bob {
+  0%, 100% { transform: translateY(0); }
+  50%      { transform: translateY(-3px); }
+}
+@keyframes wm-ken-burns {
+  0%   { transform: scale(1.05) translate(0, 0); }
+  50%  { transform: scale(1.12) translate(-1.5%, -1%); }
+  100% { transform: scale(1.05) translate(0, 0); }
+}
+@keyframes wm-shimmer {
+  0%   { transform: translateX(-120%); }
+  100% { transform: translateX(220%); }
+}
+@keyframes wm-grid-drift {
+  0%   { background-position: 0 0; }
+  100% { background-position: 60px 60px; }
+}
+@keyframes wm-blob-1 {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  50%      { transform: translate(20px, -30px) scale(1.08); }
+}
+@keyframes wm-blob-2 {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  50%      { transform: translate(-25px, 25px) scale(1.05); }
+}
+
+.wm-fade-up { opacity: 0; animation: wm-fade-up 600ms cubic-bezier(.16,1,.3,1) forwards; }
+.wm-fade-up-soft { opacity: 0; animation: wm-fade-up-soft 700ms cubic-bezier(.16,1,.3,1) forwards; }
+.wm-dot { display: inline-block; animation: wm-dot-bob 2.6s ease-in-out infinite; transform-origin: center; }
+.wm-ken { animation: wm-ken-burns 24s ease-in-out infinite; }
+.wm-grid {
+  background-image:
+    linear-gradient(var(--border-color) 1px, transparent 1px),
+    linear-gradient(90deg, var(--border-color) 1px, transparent 1px);
+  background-size: 60px 60px;
+  animation: wm-grid-drift 30s linear infinite;
+  opacity: 0.5;
+}
+.wm-blob {
+  position: absolute;
+  border-radius: 9999px;
+  filter: blur(60px);
+  pointer-events: none;
+  mix-blend-mode: multiply;
+}
+html.dark .wm-blob { mix-blend-mode: screen; }
+.wm-blob-1 { animation: wm-blob-1 12s ease-in-out infinite; }
+.wm-blob-2 { animation: wm-blob-2 14s ease-in-out infinite; }
+
+/* Nudge utility: subtle hover lift + press */
+.wm-nudge { transition: transform 180ms cubic-bezier(.16,1,.3,1), box-shadow 180ms ease; }
+.wm-nudge:hover { transform: translateY(-1.5px); box-shadow: 0 8px 24px -10px rgba(0, 47, 167, 0.45); }
+.wm-nudge:active { transform: translateY(0.5px) scale(0.985); transition-duration: 80ms; }
+html.dark .wm-nudge:hover { box-shadow: 0 8px 24px -10px rgba(124, 156, 255, 0.5); }
+
+/* Shimmer overlay (used on busy button) */
+.wm-shimmer {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+.wm-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(120deg, transparent 30%, rgba(255,255,255,0.35) 50%, transparent 70%);
+  transform: translateX(-120%);
+  animation: wm-shimmer 1.6s linear infinite;
+  pointer-events: none;
+}
+
+/* Input focus draw-in underline */
+.wm-input-wrap { position: relative; }
+.wm-input-wrap::after {
+  content: "";
+  position: absolute;
+  left: 0; right: 0; bottom: 0;
+  height: 2px;
+  background: var(--accent-primary);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 220ms cubic-bezier(.16,1,.3,1);
+  pointer-events: none;
+}
+.wm-input-wrap:focus-within::after { transform: scaleX(1); }
+
+/* Arrow nudge on link hover */
+.wm-arrow { display: inline-block; transition: transform 180ms cubic-bezier(.16,1,.3,1); }
+.wm-arrow-parent:hover .wm-arrow { transform: translateX(3px); }
+
+/* Cursor spotlight on right pane */
+.wm-spotlight {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    260px circle at var(--spot-x, 50%) var(--spot-y, 50%),
+    rgba(255,255,255,0.18),
+    transparent 70%
+  );
+  transition: background-position 200ms ease;
+  mix-blend-mode: overlay;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wm-fade-up, .wm-fade-up-soft, .wm-dot, .wm-ken,
+  .wm-grid, .wm-blob-1, .wm-blob-2, .wm-shimmer::after {
+    animation: none !important;
+  }
+  .wm-nudge:hover, .wm-nudge:active { transform: none !important; }
+}
