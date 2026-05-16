@@ -43,15 +43,19 @@ Build a complete dashboard that:
 - ✅ Local times across UI (browser-local via `Date.toLocaleString`)
 - ✅ README.md — full Windows + Mac beginner step-by-step
 - ✅ 28/28 backend tests passing (iteration 2)
+- ✅ **2026-02 — Background sync job + polling** — `/api/mailbox/sync` no longer blocks the HTTP connection; it queues an async task and returns a `job_id` immediately. New endpoints `GET /api/mailbox/sync/status/{job_id}` and `GET /api/mailbox/sync/active` let the frontend poll every 3s. Dashboard shows a live progress card with percentage + stage message + counts. On page refresh, polling auto-resumes. Backend startup resets orphaned `queued/running` jobs to `error`. **Resolves the 3m48s gateway timeout for 15k+ email mailboxes.** All 41/41 tests pass (13 new + 28 regression).
 
 ## Backlog (deferred)
 ### P1
+- Server-side CSV import for Audiences with duplicate prevention (currently client-side only)
 - Incremental upsert on sync (by Message-ID) instead of delete+reinsert — preserves thread IDs across syncs
-- Localized Drafts folder detection (Yandex sometimes uses "Черновики") via LIST + special-use flag
+- Cancel-sync button in the progress card UI
 - Rate-limit /style/analyze and /drafts/generate
 
 ### P2
-- Split server.py into modules (auth, mailbox, drafts, threads, style, companies)
+- Split server.py (~1950 lines) into modules (auth, mailbox, sync_service, drafts, threads, style, companies)
+- Heartbeat-based reaper for stale sync jobs (instead of one-shot startup cleanup)
+- More frequent _update_job calls inside _perform_sync_persistence to keep polling smooth on huge mailboxes
 - Short-lived signed URL for CSV export
 - HTTPBearer(auto_error=False) so missing token returns 401 (not 403)
 - Migrate to FastAPI lifespan handler
@@ -59,4 +63,5 @@ Build a complete dashboard that:
 - Multi-account support (already in DB schema via per-user threading)
 
 ## Next Action Items
-- User to follow README to set up locally, generate Yandex App Password, sign in, sync, analyze style, generate first draft, push to Yandex Drafts.
+- User to test the new background sync against their real 15k+ mailbox.
+- Then proceed with P1 server-side Audience CSV import.
