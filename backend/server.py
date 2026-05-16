@@ -355,7 +355,9 @@ def _extract_text_from_attachment(att: dict) -> str:
 
 
 async def _ensure_attachment_text(email_id: str, user_id: str) -> str:
-    """Return cached or freshly-extracted attachment_text for an email. Caches in db.emails."""
+    """Return cached or freshly-extracted attachment_text for an email. Caches in db.emails.
+    Runs CPU-bound extraction (pypdf/OCR) in a thread executor to avoid blocking the event loop.
+    """
     row = await db.emails.find_one(
         {"user_id": user_id, "id": email_id},
         {"_id": 0, "attachments": 1, "attachment_text": 1},
@@ -369,12 +371,16 @@ async def _ensure_attachment_text(email_id: str, user_id: str) -> str:
     if not atts:
         await db.emails.update_one({"user_id": user_id, "id": email_id}, {"$set": {"attachment_text": ""}})
         return ""
-    parts = []
-    for att in atts:
-        t = _extract_text_from_attachment(att)
-        if t:
-            parts.append(f"[Attachment: {att.get('filename','')}]\n{t}")
-    combined = "\n\n".join(parts)
+
+    def _extract_all_sync(attachments):
+        parts = []
+        for att in attachments:
+            t = _extract_text_from_attachment(att)
+            if t:
+                parts.append(f"[Attachment: {att.get('filename','')}]\n{t}")
+        return "\n\n".join(parts)
+
+    combined = await asyncio.to_thread(_extract_all_sync, atts)
     await db.emails.update_one(
         {"user_id": user_id, "id": email_id},
         {"$set": {"attachment_text": combined}},
