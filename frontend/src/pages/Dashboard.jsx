@@ -33,11 +33,13 @@ export default function Dashboard() {
   const pollJob = async (jobId) => {
     setSyncing(true);
     let attempts = 0;
-    const maxAttempts = 600; // ~30 min
+    let notFound404 = 0;
+    const maxAttempts = 1200; // ~60 min for very large mailboxes
     while (attempts < maxAttempts) {
       attempts++;
       try {
         const { data } = await api.get(`/mailbox/sync/status/${jobId}`);
+        notFound404 = 0;
         setSyncJob(data);
         if (data.state === "done") {
           const c = data.counts || {};
@@ -50,7 +52,23 @@ export default function Dashboard() {
           break;
         }
       } catch (e) {
+        const code = e.response?.status;
+        if (code === 404) {
+          notFound404 += 1;
+          // After 5 consecutive 404s, assume the job was wiped by a backend restart
+          if (notFound404 >= 5) {
+            toast.error("Sync job was reset", { description: "The server restarted. Click Sync mailbox to resume.", duration: 10000 });
+            break;
+          }
+        }
         // transient network — keep polling
+      }
+      // Refresh stats every 6s while syncing so KPI tiles tick up as emails stream in
+      if (attempts % 2 === 0) {
+        try {
+          const { data: s } = await api.get("/stats");
+          setStats(s);
+        } catch {}
       }
       await new Promise(r => setTimeout(r, 3000));
     }

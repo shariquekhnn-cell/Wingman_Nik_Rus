@@ -234,10 +234,15 @@ def _get_body(msg) -> str:
         body = "\n".join(cleaned_lines)
     return body[:8000]
 
-def _connect_imap(email_addr: str, password: str) -> imaplib.IMAP4_SSL:
+def _connect_imap(email_addr: str, password: str, timeout: int = 90) -> imaplib.IMAP4_SSL:
     ctx = ssl.create_default_context()
-    imap = imaplib.IMAP4_SSL(YANDEX_IMAP_HOST, YANDEX_IMAP_PORT, ssl_context=ctx)
+    imap = imaplib.IMAP4_SSL(YANDEX_IMAP_HOST, YANDEX_IMAP_PORT, ssl_context=ctx, timeout=timeout)
     imap.login(email_addr, password)
+    # Set socket timeout so a stuck FETCH eventually fails instead of hanging forever
+    try:
+        imap.sock.settimeout(timeout)
+    except Exception:
+        pass
     return imap
 
 def normalize_subject(s: str) -> str:
@@ -309,18 +314,27 @@ def _parse_imap_message(raw: bytes, folder: str, uid_str: str) -> Optional[dict]
         return None
 
 
-def _bulk_fetch_uids(imap: imaplib.IMAP4_SSL, uids: list, chunk: int = 100) -> list:
-    """Fetch many messages in one IMAP FETCH command per chunk. Returns [(uid_str, raw_bytes), ...]."""
+def _bulk_fetch_uids(imap: imaplib.IMAP4_SSL, uids: list, chunk: int = 50, on_batch=None) -> list:
+    """Fetch many messages in one IMAP FETCH command per chunk. Returns [(uid_str, raw_bytes), ...].
+    on_batch(parsed_count_in_this_batch) — optional callback fired after each FETCH batch completes.
+    """
     out = []
     for i in range(0, len(uids), chunk):
         batch = uids[i:i+chunk]
         ids_str = b",".join(batch).decode() if isinstance(batch[0], bytes) else ",".join(batch)
+        batch_out = []
         try:
             typ, data = imap.uid("FETCH", ids_str, "(RFC822)")
         except Exception as e:
             logger.warning(f"bulk fetch error: {e}")
+            if on_batch:
+                try: on_batch(0)
+                except Exception: pass
             continue
         if typ != "OK" or not data:
+            if on_batch:
+                try: on_batch(0)
+                except Exception: pass
             continue
         for entry in data:
             if isinstance(entry, tuple) and len(entry) >= 2:
@@ -330,22 +344,42 @@ def _bulk_fetch_uids(imap: imaplib.IMAP4_SSL, uids: list, chunk: int = 100) -> l
                     continue
                 m = re.search(rb"UID\s+(\d+)", meta or b"")
                 uid = m.group(1).decode() if m else ""
-                out.append((uid, raw))
+                batch_out.append((uid, raw))
+        out.extend(batch_out)
+        if on_batch:
+            try: on_batch(len(batch_out))
+            except Exception: pass
     return out
 
 
-def _fetch_uid_chunk_isolated(yandex_email: str, password: str, folder: str, uids: list) -> list:
-    """Open a dedicated IMAP connection and fetch a chunk of UIDs. Used for parallelism."""
+def _fetch_uid_chunk_isolated(yandex_email: str, password: str, folder: str, uids: list, on_parsed_batch=None) -> list:
+    """Open a dedicated IMAP connection and fetch a chunk of UIDs. Used for parallelism.
+    on_parsed_batch(list_of_parsed_emails) — optional callback fired after each 50-UID batch parsed.
+    """
     out = []
     try:
         imap = _connect_imap(yandex_email, password)
         try:
             imap.select(f'"{folder}"', readonly=True)
-            fetched = _bulk_fetch_uids(imap, uids, chunk=200)
-            for uid_str, raw in fetched:
-                parsed = _parse_imap_message(raw, folder, uid_str)
-                if parsed:
-                    out.append(parsed)
+
+            def _batch_cb(_count_unused):
+                pass  # replaced below to capture parsed-batch results
+
+            # We need to capture parsed emails per batch — wrap _bulk_fetch_uids inline.
+            for i in range(0, len(uids), 50):
+                batch_uids = uids[i:i+50]
+                fetched = _bulk_fetch_uids(imap, batch_uids, chunk=50)
+                parsed_batch = []
+                for uid_str, raw in fetched:
+                    parsed = _parse_imap_message(raw, folder, uid_str)
+                    if parsed:
+                        parsed_batch.append(parsed)
+                out.extend(parsed_batch)
+                if on_parsed_batch and parsed_batch:
+                    try:
+                        on_parsed_batch(parsed_batch)
+                    except Exception as cbex:
+                        logger.warning(f"on_parsed_batch error: {cbex}")
         finally:
             try: imap.logout()
             except Exception: pass
@@ -354,11 +388,15 @@ def _fetch_uid_chunk_isolated(yandex_email: str, password: str, folder: str, uid
     return out
 
 
-def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, limit: int, since_uid: int = 0, parallelism: int = 4, progress_cb=None, chunk_cb=None) -> tuple:
+def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, limit: int, since_uid: int = 0, parallelism: int = 2, progress_cb=None, chunk_cb=None) -> tuple:
     """Discover UIDs on one connection, then fetch them in parallel on multiple connections.
-    progress_cb(done:int, total:int) — called after each parallel chunk finishes.
-    chunk_cb(parsed_emails:list) — called with each chunk's parsed emails so caller can stream-insert.
+    Uses many SMALL chunks (~200 UIDs each) with a bounded worker pool, so progress + chunk
+    callbacks fire frequently (every ~50 emails per worker batch).
+
+    progress_cb(done:int, total:int) — called as parsed emails accumulate (thread-safe expected).
+    chunk_cb(parsed_emails:list) — called with each 50-email batch so caller can stream-insert.
     """
+    import threading
     from concurrent.futures import ThreadPoolExecutor, as_completed
     # Step 1: discover UIDs
     try:
@@ -393,32 +431,42 @@ def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, 
         try: progress_cb(0, total)
         except Exception: pass
 
-    # Step 2: split into chunks, one per worker
-    n = max(1, min(parallelism, (len(uids) + 399) // 400))
-    chunk_size = (len(uids) + n - 1) // n
-    chunks = [uids[i:i + chunk_size] for i in range(0, len(uids), chunk_size)]
+    # Step 2: split into MANY small chunks of ~200 UIDs each
+    CHUNK = 200
+    chunks = [uids[i:i + CHUNK] for i in range(0, len(uids), CHUNK)]
 
-    # Step 3: parallel fetch — emit progress + chunk callbacks as each finishes
+    # Thread-safe state
+    lock = threading.Lock()
     results = []
     highest = since_uid
     done = 0
-    with ThreadPoolExecutor(max_workers=n) as ex:
-        futures = [ex.submit(_fetch_uid_chunk_isolated, yandex_email, password, folder, c) for c in chunks]
+
+    def _per_batch(parsed_batch):
+        nonlocal done, highest
+        with lock:
+            for r in parsed_batch:
+                results.append(r)
+                if r["imap_uid"] > highest:
+                    highest = r["imap_uid"]
+            done += len(parsed_batch)
+            local_done, local_total = done, total
+        if chunk_cb and parsed_batch:
+            try: chunk_cb(parsed_batch)
+            except Exception as e:
+                logger.warning(f"chunk_cb error: {e}")
+        if progress_cb:
+            try: progress_cb(local_done, local_total)
+            except Exception: pass
+
+    # Step 3: parallel fetch — bounded worker pool, many small chunks
+    with ThreadPoolExecutor(max_workers=parallelism) as ex:
+        futures = [
+            ex.submit(_fetch_uid_chunk_isolated, yandex_email, password, folder, c, _per_batch)
+            for c in chunks
+        ]
         for fut in as_completed(futures):
             try:
-                chunk_results = fut.result(timeout=600)
-                for r in chunk_results:
-                    results.append(r)
-                    if r["imap_uid"] > highest:
-                        highest = r["imap_uid"]
-                done += len(chunk_results)
-                if chunk_cb and chunk_results:
-                    try: chunk_cb(chunk_results)
-                    except Exception as cbex:
-                        logger.warning(f"chunk_cb error: {cbex}")
-                if progress_cb:
-                    try: progress_cb(done, total)
-                    except Exception: pass
+                fut.result(timeout=300)
             except Exception as e:
                 logger.warning(f"parallel chunk failed: {e}")
 
@@ -606,6 +654,11 @@ async def _run_sync_job(user_id: str, job_id: str):
         # Shared mutable counters across stages
         counters = {"inbox_fetched": 0, "outbox_fetched": 0, "inbox_inserted": 0, "outbox_inserted": 0}
         mids_lock = asyncio.Lock()
+        # Throttle DB writes to ~1.5s
+        progress_throttle = {"inbox": 0.0, "outbox": 0.0}
+        # Track in-flight chunk inserts so we can drain before rebuilding threads
+        pending_inserts = []
+        import time as _time
 
         async def _insert_chunk(parsed_chunk, direction):
             nonlocal existing_mids
@@ -621,33 +674,43 @@ async def _run_sync_job(user_id: str, job_id: str):
             if new_docs:
                 try:
                     await db.emails.insert_many(new_docs, ordered=False)
+                    counters[f"{direction}_inserted"] += len(new_docs)
                 except Exception as ex:
                     logger.warning(f"streaming insert failed: {ex}")
-                counters[f"{direction}_inserted"] += len(new_docs)
 
         def _make_progress_cb(direction, base, span):
             def cb(done, total):
+                # Throttle: skip if we updated less than 1.5s ago and we're not at the end
+                now = _time.time()
+                if total and done < total and (now - progress_throttle[direction]) < 1.5:
+                    counters[f"{direction}_fetched"] = done
+                    return
+                progress_throttle[direction] = now
                 pct = base + (int(span * (done / total)) if total else span)
                 counters[f"{direction}_fetched"] = done
                 msg = f"Fetching {direction} · {done}/{total}"
-                fut = asyncio.run_coroutine_threadsafe(
-                    _update_job(job_id, progress=min(pct, base + span),
-                                message=msg, counts=dict(counters)),
-                    loop,
-                )
-                try: fut.result(timeout=5)
+                # Fire-and-forget: don't block the IMAP fetch thread on Mongo writes
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        _update_job(job_id, progress=min(pct, base + span),
+                                    message=msg, counts=dict(counters)),
+                        loop,
+                    )
                 except Exception: pass
             return cb
 
         def _make_chunk_cb(direction):
             def cb(parsed_chunk):
-                fut = asyncio.run_coroutine_threadsafe(
-                    _insert_chunk(parsed_chunk, direction),
-                    loop,
-                )
-                try: fut.result(timeout=60)
+                # Fire-and-forget streaming insert. Memory stays bounded because each
+                # parsed_chunk is ~50 emails (8KB body cap) ≈ 500KB.
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(
+                        _insert_chunk(parsed_chunk, direction),
+                        loop,
+                    )
+                    pending_inserts.append(fut)
                 except Exception as ex:
-                    logger.warning(f"chunk insert wait failed: {ex}")
+                    logger.warning(f"chunk schedule failed: {ex}")
             return cb
 
         await _update_job(job_id, stage="fetching_inbox", progress=15, message="Fetching inbox…")
@@ -655,7 +718,7 @@ async def _run_sync_job(user_id: str, job_id: str):
             None,
             lambda: fetch_folder_emails_parallel(
                 yandex_email, password, "INBOX", limit=20000,
-                since_uid=int(last_uids.get("INBOX") or 0), parallelism=4,
+                since_uid=int(last_uids.get("INBOX") or 0), parallelism=2,
                 progress_cb=_make_progress_cb("inbox", 15, 30),
                 chunk_cb=_make_chunk_cb("inbox"),
             ),
@@ -667,7 +730,7 @@ async def _run_sync_job(user_id: str, job_id: str):
             None,
             lambda: fetch_folder_emails_parallel(
                 yandex_email, password, sent_folder, limit=20000,
-                since_uid=int(last_uids.get(sent_folder) or 0), parallelism=4,
+                since_uid=int(last_uids.get(sent_folder) or 0), parallelism=2,
                 progress_cb=_make_progress_cb("outbox", 45, 20),
                 chunk_cb=_make_chunk_cb("outbox"),
             ),
@@ -676,6 +739,16 @@ async def _run_sync_job(user_id: str, job_id: str):
         await _update_job(job_id, stage="indexing", progress=68,
                           message=f"Indexing {counters['inbox_inserted'] + counters['outbox_inserted']} new emails…",
                           counts=dict(counters))
+
+        # Drain any in-flight chunk inserts before rebuilding threads/companies
+        if pending_inserts:
+            try:
+                await asyncio.gather(
+                    *[asyncio.wrap_future(f) for f in pending_inserts],
+                    return_exceptions=True,
+                )
+            except Exception as ex:
+                logger.warning(f"drain pending inserts failed: {ex}")
 
         inbox_last_uid, sent_last_uid = inbox_last, sent_last
         # Note: emails are already streaming-inserted; pass empty lists to skip re-insert.
