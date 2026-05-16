@@ -1460,6 +1460,7 @@ Now produce the email body."""
         ),
     ).with_model("openai", "gpt-5.2")
 
+    body = ""
     try:
         body = await chat.send_message(UserMessage(text=prompt))
     except Exception as ex:
@@ -1577,6 +1578,7 @@ async def save_draft(draft_id: str, user=Depends(get_current_user)):
 
     def _save():
         imap = _connect_imap(user["yandex_email"], password)
+        ok, err = False, "unknown"
         try:
             ok, err = save_draft_to_yandex(
                 imap,

@@ -26,7 +26,9 @@ export default function Dashboard() {
       const [s, st] = await Promise.all([api.get("/stats"), api.get("/style")]);
       setStats(s.data);
       setStyle(st.data && Object.keys(st.data).length ? st.data : null);
-    } catch {}
+    } catch (e) {
+      console.error("Dashboard load failed:", e);
+    }
   };
 
   // Poll an active sync job until it terminates
@@ -68,7 +70,9 @@ export default function Dashboard() {
         try {
           const { data: s } = await api.get("/stats");
           setStats(s);
-        } catch {}
+        } catch (e) {
+          console.error("Stats refresh failed:", e);
+        }
       }
       await new Promise(r => setTimeout(r, 3000));
     }
@@ -87,7 +91,9 @@ export default function Dashboard() {
           setSyncJob(data);
           pollJob(data.id);
         }
-      } catch {}
+      } catch (e) {
+        console.error("Resume-poll check failed:", e);
+      }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -206,7 +212,7 @@ export default function Dashboard() {
                 <div>
                   <div className="label-cap mb-2 mt-3">Common phrases</div>
                   <div className="flex flex-wrap gap-2">
-                    {style.common_phrases.slice(0, 8).map((p, i) => <span key={i} className="pill">{String(p)}</span>)}
+                    {style.common_phrases.slice(0, 8).map((p, i) => <span key={`${i}-${p}`} className="pill">{String(p)}</span>)}
                   </div>
                 </div>
               )}
@@ -221,11 +227,11 @@ export default function Dashboard() {
             <div className="text-sm text-[--text-secondary]">Sync your mailbox to see language distribution.</div>
           ) : (
             <div className="space-y-3">
-              {stats.languages.slice(0, 8).map((l, i) => {
+              {stats.languages.slice(0, 8).map((l) => {
                 const max = stats.languages[0].count || 1;
                 const pct = Math.max(4, Math.round((l.count / max) * 100));
                 return (
-                  <div key={i}>
+                  <div key={l.language || "unknown"}>
                     <div className="flex justify-between text-xs mb-1">
                       <span className="font-mono uppercase">{l.language}</span>
                       <span className="text-[--text-tertiary]">{l.count}</span>

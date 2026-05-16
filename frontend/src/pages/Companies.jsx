@@ -69,8 +69,8 @@ export default function Companies() {
                     <div className="bg-[--bg-secondary] border-t border-[--border-color] px-5 py-3" data-testid={`company-contacts-${c.domain}`}>
                       <div className="label-cap mb-2">{(c.contacts || []).length} contacts</div>
                       <div className="space-y-1.5">
-                        {(c.contacts || []).map((x, i) => (
-                          <div key={i} className="flex items-center gap-3 text-sm py-1.5 border-b border-[--border-color] last:border-0">
+                        {(c.contacts || []).map((x) => (
+                          <div key={x.email || x.name} className="flex items-center gap-3 text-sm py-1.5 border-b border-[--border-color] last:border-0">
                             <Mail size={12} className="text-[--text-tertiary] shrink-0" />
                             <span className="font-medium min-w-0 truncate">{x.name || "(no name)"}</span>
                             <span className="font-mono text-xs text-[--text-tertiary] ml-auto">{x.email}</span>
