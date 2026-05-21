@@ -242,10 +242,13 @@ ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024  # 5 MB
 ATTACHMENT_EXTRACT_CHAR_CAP = 8000       # cap extracted text per attachment
 
 
-def _extract_attachments(msg) -> list:
+def _extract_attachments(msg, store_bytes: bool = True) -> list:
     """Walk a parsed RFC822 message and return a list of stored attachments.
     Each entry: {filename, mime_type, size, content_b64 or None (if too big), too_big: bool}
     Aggregate cap of 12MB per email to stay safely under MongoDB's 16MB doc limit.
+
+    When store_bytes=False (used for very large mailboxes): extract text inline and
+    store it in entry["attachment_text"] instead of keeping the raw bytes around.
     """
     out = []
     if not msg.is_multipart():
@@ -278,11 +281,30 @@ def _extract_attachments(msg) -> list:
             "content_b64": None,
             "too_big": False,
         }
-        if size > ATTACHMENT_MAX_BYTES or total_stored + size > AGG_CAP:
+        if size > ATTACHMENT_MAX_BYTES:
             entry["too_big"] = True
+        elif store_bytes:
+            if total_stored + size > AGG_CAP:
+                entry["too_big"] = True
+            else:
+                entry["content_b64"] = base64.b64encode(payload).decode("ascii")
+                total_stored += size
         else:
-            entry["content_b64"] = base64.b64encode(payload).decode("ascii")
-            total_stored += size
+            # Large-mailbox mode: extract text NOW, discard bytes
+            try:
+                tmp_att = {
+                    "filename": entry["filename"],
+                    "mime_type": mime_type,
+                    "size": size,
+                    "content_b64": base64.b64encode(payload).decode("ascii"),
+                    "too_big": False,
+                }
+                txt = _extract_text_from_attachment(tmp_att)
+                entry["attachment_text"] = txt
+                entry["content_b64"] = None  # bytes discarded
+            except Exception as ex:
+                logger.warning(f"inline extract failed {filename}: {ex}")
+                entry["attachment_text"] = ""
         out.append(entry)
         if len(out) >= 20:
             break  # safety: max 20 attachments per email
@@ -433,7 +455,7 @@ def extract_company_from_email(addr: str, name: str = "") -> Optional[dict]:
     return {"domain": domain, "company": company_name, "contact_name": name or addr.split("@")[0]}
 
 
-def _parse_imap_message(raw: bytes, folder: str, uid_str: str) -> Optional[dict]:
+def _parse_imap_message(raw: bytes, folder: str, uid_str: str, store_attachment_bytes: bool = True) -> Optional[dict]:
     try:
         msg = email_lib.message_from_bytes(raw)
         subject = _decode_header_str(msg.get("Subject", ""))
@@ -445,9 +467,18 @@ def _parse_imap_message(raw: bytes, folder: str, uid_str: str) -> Optional[dict]
         except Exception:
             sent_at = datetime.now(timezone.utc).isoformat()
         body = _get_body(msg)
-        attachments = _extract_attachments(msg)
+        attachments = _extract_attachments(msg, store_bytes=store_attachment_bytes)
+        # Aggregate per-email attachment_text if extraction was inlined (store_bytes=False)
+        att_text_inline = None
+        if not store_attachment_bytes and attachments:
+            parts = []
+            for att in attachments:
+                t = att.get("attachment_text") or ""
+                if t:
+                    parts.append(f"[Attachment: {att.get('filename','')}]\n{t}")
+            att_text_inline = "\n\n".join(parts) if parts else ""
         message_id = msg.get("Message-ID", "") or msg.get("Message-Id", "") or uid_str
-        return {
+        out = {
             "message_id": message_id.strip(),
             "imap_uid": int(uid_str) if uid_str.isdigit() else 0,
             "in_reply_to": (msg.get("In-Reply-To", "") or "").strip(),
@@ -464,6 +495,9 @@ def _parse_imap_message(raw: bytes, folder: str, uid_str: str) -> Optional[dict]
             "language": detect_language(body or subject),
             "attachments": attachments,
         }
+        if att_text_inline is not None:
+            out["attachment_text"] = att_text_inline
+        return out
     except Exception as e:
         logger.warning(f"parse error uid={uid_str}: {e}")
         return None
@@ -507,7 +541,7 @@ def _bulk_fetch_uids(imap: imaplib.IMAP4_SSL, uids: list, chunk: int = 50, on_ba
     return out
 
 
-def _fetch_uid_chunk_isolated(yandex_email: str, password: str, folder: str, uids: list, on_parsed_batch=None) -> list:
+def _fetch_uid_chunk_isolated(yandex_email: str, password: str, folder: str, uids: list, on_parsed_batch=None, store_attachment_bytes: bool = True) -> list:
     """Open a dedicated IMAP connection and fetch a chunk of UIDs. Used for parallelism.
     on_parsed_batch(list_of_parsed_emails) — optional callback fired after each 50-UID batch parsed.
     """
@@ -517,24 +551,23 @@ def _fetch_uid_chunk_isolated(yandex_email: str, password: str, folder: str, uid
         try:
             imap.select(f'"{folder}"', readonly=True)
 
-            def _batch_cb(_count_unused):
-                pass  # replaced below to capture parsed-batch results
-
             # We need to capture parsed emails per batch — wrap _bulk_fetch_uids inline.
             for i in range(0, len(uids), 50):
                 batch_uids = uids[i:i+50]
                 fetched = _bulk_fetch_uids(imap, batch_uids, chunk=50)
                 parsed_batch = []
                 for uid_str, raw in fetched:
-                    parsed = _parse_imap_message(raw, folder, uid_str)
+                    parsed = _parse_imap_message(raw, folder, uid_str, store_attachment_bytes=store_attachment_bytes)
                     if parsed:
                         parsed_batch.append(parsed)
-                out.extend(parsed_batch)
                 if on_parsed_batch and parsed_batch:
                     try:
                         on_parsed_batch(parsed_batch)
                     except Exception as cbex:
                         logger.warning(f"on_parsed_batch error: {cbex}")
+                # Only keep in `out` if the caller didn't supply a streaming sink
+                if on_parsed_batch is None:
+                    out.extend(parsed_batch)
         finally:
             try: imap.logout()
             except Exception: pass
@@ -543,13 +576,16 @@ def _fetch_uid_chunk_isolated(yandex_email: str, password: str, folder: str, uid
     return out
 
 
-def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, limit: int, since_uid: int = 0, parallelism: int = 2, progress_cb=None, chunk_cb=None) -> tuple:
+def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, limit: Optional[int] = None, since_uid: int = 0, parallelism: int = 2, progress_cb=None, chunk_cb=None, store_attachment_bytes: bool = True) -> tuple:
     """Discover UIDs on one connection, then fetch them in parallel on multiple connections.
     Uses many SMALL chunks (~200 UIDs each) with a bounded worker pool, so progress + chunk
     callbacks fire frequently (every ~50 emails per worker batch).
 
+    limit=None (default): no cap — fetch every email in the folder.
     progress_cb(done:int, total:int) — called as parsed emails accumulate (thread-safe expected).
     chunk_cb(parsed_emails:list) — called with each 50-email batch so caller can stream-insert.
+                                    When chunk_cb is set, parsed emails are NOT accumulated
+                                    in memory (caller is responsible for persistence).
     """
     import threading
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -573,7 +609,8 @@ def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, 
     if status_ != "OK" or not data or not data[0]:
         return [], since_uid
     uids = data[0].split()
-    if since_uid == 0 and len(uids) > limit:
+    # Only apply a cap if the caller explicitly set one
+    if since_uid == 0 and limit is not None and len(uids) > limit:
         uids = uids[-limit:]
     if not uids:
         if progress_cb:
@@ -590,9 +627,10 @@ def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, 
     CHUNK = 200
     chunks = [uids[i:i + CHUNK] for i in range(0, len(uids), CHUNK)]
 
-    # Thread-safe state
+    # Thread-safe state (only counters; we DO NOT keep parsed emails in RAM when streaming)
     lock = threading.Lock()
-    results = []
+    streaming = chunk_cb is not None
+    results = []  # remains empty when streaming
     highest = since_uid
     done = 0
 
@@ -600,9 +638,10 @@ def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, 
         nonlocal done, highest
         with lock:
             for r in parsed_batch:
-                results.append(r)
                 if r["imap_uid"] > highest:
                     highest = r["imap_uid"]
+            if not streaming:
+                results.extend(parsed_batch)
             done += len(parsed_batch)
             local_done, local_total = done, total
         if chunk_cb and parsed_batch:
@@ -616,7 +655,7 @@ def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, 
     # Step 3: parallel fetch — bounded worker pool, many small chunks
     with ThreadPoolExecutor(max_workers=parallelism) as ex:
         futures = [
-            ex.submit(_fetch_uid_chunk_isolated, yandex_email, password, folder, c, _per_batch)
+            ex.submit(_fetch_uid_chunk_isolated, yandex_email, password, folder, c, _per_batch, store_attachment_bytes)
             for c in chunks
         ]
         for fut in as_completed(futures):
@@ -799,12 +838,22 @@ async def _run_sync_job(user_id: str, job_id: str):
         sent_folder = await loop.run_in_executor(None, _probe)
         last_uids = user.get("last_uids") or {}
 
-        # Pre-load existing message_ids for dedup during streaming inserts
+        # Determine attachment storage mode based on existing mailbox size.
+        # For mailboxes > 30k emails, skip storing raw attachment bytes (extract
+        # text inline at parse time and discard bytes) to keep MongoDB usage bounded.
+        existing_email_count = await db.emails.count_documents({"user_id": user["id"]})
+        store_attachment_bytes = existing_email_count <= 30000
+        if not store_attachment_bytes:
+            logger.info(f"large-mailbox mode: {existing_email_count} existing emails → not storing attachment bytes")
+
+        # Pre-load existing message_ids for dedup during streaming inserts.
+        # Skip on a true first sync (nothing to dedup against).
         existing_mids = set()
-        async for row in db.emails.find({"user_id": user["id"]}, {"_id": 0, "message_id": 1}):
-            mid = row.get("message_id")
-            if mid:
-                existing_mids.add(mid)
+        if existing_email_count > 0:
+            async for row in db.emails.find({"user_id": user["id"]}, {"_id": 0, "message_id": 1}):
+                mid = row.get("message_id")
+                if mid:
+                    existing_mids.add(mid)
 
         # Shared mutable counters across stages
         counters = {"inbox_fetched": 0, "outbox_fetched": 0, "inbox_inserted": 0, "outbox_inserted": 0}
@@ -813,6 +862,10 @@ async def _run_sync_job(user_id: str, job_id: str):
         progress_throttle = {"inbox": 0.0, "outbox": 0.0}
         # Track in-flight chunk inserts so we can drain before rebuilding threads
         pending_inserts = []
+        # Track highest UID seen per (direction, folder) for incremental persistence
+        highest_uid_per_folder = {"INBOX": int(last_uids.get("INBOX") or 0),
+                                  sent_folder: int(last_uids.get(sent_folder) or 0)}
+        last_uid_persist_at = {"count": 0}  # persist every 500 inserts
         import time as _time
 
         async def _insert_chunk(parsed_chunk, direction):
@@ -830,6 +883,22 @@ async def _run_sync_job(user_id: str, job_id: str):
                 try:
                     await db.emails.insert_many(new_docs, ordered=False)
                     counters[f"{direction}_inserted"] += len(new_docs)
+                    # Track highest UID for incremental resume
+                    folder_for_dir = "INBOX" if direction == "inbox" else sent_folder
+                    max_uid_in_chunk = max((d.get("imap_uid") or 0) for d in new_docs)
+                    if max_uid_in_chunk > highest_uid_per_folder.get(folder_for_dir, 0):
+                        highest_uid_per_folder[folder_for_dir] = max_uid_in_chunk
+                    # Persist last_uids every ~500 inserts so a backend restart resumes correctly
+                    last_uid_persist_at["count"] += len(new_docs)
+                    if last_uid_persist_at["count"] >= 500:
+                        last_uid_persist_at["count"] = 0
+                        try:
+                            await db.users.update_one(
+                                {"id": user["id"]},
+                                {"$set": {"last_uids": dict(highest_uid_per_folder)}},
+                            )
+                        except Exception as ex:
+                            logger.warning(f"incremental last_uids persist failed: {ex}")
                 except Exception as ex:
                     logger.warning(f"streaming insert failed: {ex}")
 
@@ -872,10 +941,11 @@ async def _run_sync_job(user_id: str, job_id: str):
         inbox, inbox_last = await loop.run_in_executor(
             None,
             lambda: fetch_folder_emails_parallel(
-                yandex_email, password, "INBOX", limit=20000,
+                yandex_email, password, "INBOX", limit=None,
                 since_uid=int(last_uids.get("INBOX") or 0), parallelism=2,
                 progress_cb=_make_progress_cb("inbox", 15, 30),
                 chunk_cb=_make_chunk_cb("inbox"),
+                store_attachment_bytes=store_attachment_bytes,
             ),
         )
         await _update_job(job_id, stage="fetching_sent", progress=45,
@@ -884,10 +954,11 @@ async def _run_sync_job(user_id: str, job_id: str):
         sent, sent_last = await loop.run_in_executor(
             None,
             lambda: fetch_folder_emails_parallel(
-                yandex_email, password, sent_folder, limit=20000,
+                yandex_email, password, sent_folder, limit=None,
                 since_uid=int(last_uids.get(sent_folder) or 0), parallelism=2,
                 progress_cb=_make_progress_cb("outbox", 45, 20),
                 chunk_cb=_make_chunk_cb("outbox"),
+                store_attachment_bytes=store_attachment_bytes,
             ),
         )
 
@@ -922,45 +993,62 @@ async def _run_sync_job(user_id: str, job_id: str):
 
 
 async def _perform_sync_persistence(user, inbox, sent, inbox_last_uid, sent_last_uid, sent_folder, job_id):
-    """Persist fetched emails, rebuild threads + companies. Returns counts dict."""
+    """Persist fetched emails, rebuild threads + companies. Returns counts dict.
+
+    Memory-bounded: streams emails from MongoDB via async cursor with field projection
+    (no body/attachments loaded), so works on mailboxes of any size.
+    """
 
     user_yandex = (user.get("yandex_email") or "").lower()
 
-    # Insert new emails (skip duplicates by message_id)
-    existing_mids = set()
-    cursor = db.emails.find({"user_id": user["id"]}, {"_id": 0, "message_id": 1})
-    async for row in cursor:
-        if row.get("message_id"):
-            existing_mids.add(row["message_id"])
+    # NOTE: when called from the streaming sync path, `inbox` and `sent` are empty —
+    # all emails already went into MongoDB via chunk_cb. We still keep this branch
+    # for backwards compatibility with any callers that pass pre-fetched email lists.
+    if inbox or sent:
+        existing_mids = set()
+        cursor = db.emails.find({"user_id": user["id"]}, {"_id": 0, "message_id": 1})
+        async for row in cursor:
+            if row.get("message_id"):
+                existing_mids.add(row["message_id"])
 
-    new_docs = []
-    for e in inbox + sent:
-        mid = (e.get("message_id") or "").strip()
-        if mid and mid in existing_mids:
-            continue
-        direction = "inbox" if e["folder"] == "INBOX" else "outbox"
-        new_docs.append({**e, "id": str(uuid.uuid4()), "user_id": user["id"], "direction": direction})
-        if mid:
-            existing_mids.add(mid)
-    if new_docs:
-        await db.emails.insert_many(new_docs)
+        new_docs = []
+        for e in inbox + sent:
+            mid = (e.get("message_id") or "").strip()
+            if mid and mid in existing_mids:
+                continue
+            direction = "inbox" if e["folder"] == "INBOX" else "outbox"
+            new_docs.append({**e, "id": str(uuid.uuid4()), "user_id": user["id"], "direction": direction})
+            if mid:
+                existing_mids.add(mid)
+        if new_docs:
+            await db.emails.insert_many(new_docs)
+    else:
+        new_docs = []
 
     await _update_job(job_id, stage="rebuilding_threads", progress=80,
-                      message=f"Rebuilding threads from {len(new_docs)} new emails…")
+                      message="Rebuilding threads…")
 
-    # Rebuild threads + companies from full DB
-    all_emails = await db.emails.find({"user_id": user["id"]}, {"_id": 0}).sort("sent_at", 1).to_list(20000)
+    # Rebuild threads + companies from full DB — STREAM via cursor with field projection.
+    # body/attachments/attachment_text not needed here, so we project them away.
     await db.threads.delete_many({"user_id": user["id"]})
     await db.companies.delete_many({"user_id": user["id"]})
 
+    PROJECTION = {
+        "_id": 0, "id": 1, "message_id": 1, "in_reply_to": 1, "references": 1,
+        "subject": 1, "from_name": 1, "from_addr": 1, "to_name": 1, "to_addr": 1,
+        "snippet": 1, "sent_at": 1, "language": 1, "direction": 1, "folder": 1,
+    }
+
     companies_map = {}
     threads_map = {}
+    processed = 0
 
-    for e in all_emails:
+    cursor = db.emails.find({"user_id": user["id"]}, PROJECTION).sort("sent_at", 1)
+    async for e in cursor:
         direction = e.get("direction", "inbox")
         # company extraction from "other side"
-        other_addr = e["from_addr"] if direction == "inbox" else e["to_addr"]
-        other_name = e["from_name"] if direction == "inbox" else e["to_name"]
+        other_addr = e.get("from_addr", "") if direction == "inbox" else e.get("to_addr", "")
+        other_name = e.get("from_name", "") if direction == "inbox" else e.get("to_name", "")
         # Skip the user's own email — they are not their own contact
         skip_company = bool(other_addr and other_addr.lower() == user_yandex)
         c = None if skip_company else extract_company_from_email(other_addr, other_name)
@@ -1008,8 +1096,8 @@ async def _perform_sync_persistence(user, inbox, sent, inbox_last_uid, sent_last
         t["messages"].append({
             "email_id": e["id"],
             "direction": direction,
-            "from_name": e["from_name"], "from_addr": e["from_addr"],
-            "to_name": e["to_name"], "to_addr": e["to_addr"],
+            "from_name": e.get("from_name", ""), "from_addr": e.get("from_addr", ""),
+            "to_name": e.get("to_name", ""), "to_addr": e.get("to_addr", ""),
             "subject": e.get("subject", ""),
             "snippet": e.get("snippet", ""),
             "sent_at": e["sent_at"],
@@ -1026,6 +1114,15 @@ async def _perform_sync_persistence(user, inbox, sent, inbox_last_uid, sent_last
         # update other_party with most recent non-empty name
         if not t["other_party_name"] and other_name:
             t["other_party_name"] = other_name
+
+        processed += 1
+        # Heartbeat so the job stays "alive" during long rebuilds
+        if processed % 5000 == 0:
+            try:
+                await _update_job(job_id, stage="rebuilding_threads",
+                                  message=f"Indexed {processed} emails into {len(threads_map)} threads…")
+            except Exception:
+                pass
 
     # Finalize and store threads
     thread_docs = []
