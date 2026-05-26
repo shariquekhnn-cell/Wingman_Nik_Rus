@@ -506,8 +506,12 @@ def _parse_imap_message(raw: bytes, folder: str, uid_str: str, store_attachment_
 def _bulk_fetch_uids(imap: imaplib.IMAP4_SSL, uids: list, chunk: int = 50, on_batch=None) -> list:
     """Fetch many messages in one IMAP FETCH command per chunk. Returns [(uid_str, raw_bytes), ...].
     on_batch(parsed_count_in_this_batch) — optional callback fired after each FETCH batch completes.
+
+    Raises ConnectionError if the underlying IMAP socket dies (socket timeout, EOF) so the
+    caller can abandon this connection and start a fresh one instead of spinning on a dead socket.
     """
     out = []
+    DEAD_SOCKET_HINTS = ("timed out", "EOF", "abort", "closed", "broken pipe", "reset by peer")
     for i in range(0, len(uids), chunk):
         batch = uids[i:i+chunk]
         ids_str = b",".join(batch).decode() if isinstance(batch[0], bytes) else ",".join(batch)
@@ -515,6 +519,10 @@ def _bulk_fetch_uids(imap: imaplib.IMAP4_SSL, uids: list, chunk: int = 50, on_ba
         try:
             typ, data = imap.uid("FETCH", ids_str, "(RFC822)")
         except Exception as e:
+            emsg = str(e).lower()
+            if any(h in emsg for h in DEAD_SOCKET_HINTS):
+                # Socket is dead — bail out so the outer loop can reconnect.
+                raise ConnectionError(f"IMAP socket dead: {e}") from e
             logger.warning(f"bulk fetch error: {e}")
             if on_batch:
                 try: on_batch(0)
@@ -544,35 +552,61 @@ def _bulk_fetch_uids(imap: imaplib.IMAP4_SSL, uids: list, chunk: int = 50, on_ba
 def _fetch_uid_chunk_isolated(yandex_email: str, password: str, folder: str, uids: list, on_parsed_batch=None, store_attachment_bytes: bool = True) -> list:
     """Open a dedicated IMAP connection and fetch a chunk of UIDs. Used for parallelism.
     on_parsed_batch(list_of_parsed_emails) — optional callback fired after each 50-UID batch parsed.
+    Reconnects the IMAP socket if it dies mid-fetch (Yandex sometimes times out on long sessions).
     """
     out = []
+    MAX_RECONNECTS = 3
+    reconnects = 0
+    idx = 0  # next UID index to fetch
+    imap = None
     try:
-        imap = _connect_imap(yandex_email, password)
-        try:
-            imap.select(f'"{folder}"', readonly=True)
-
-            # We need to capture parsed emails per batch — wrap _bulk_fetch_uids inline.
-            for i in range(0, len(uids), 50):
-                batch_uids = uids[i:i+50]
+        while idx < len(uids):
+            # (Re)connect if needed
+            if imap is None:
+                try:
+                    imap = _connect_imap(yandex_email, password)
+                    imap.select(f'"{folder}"', readonly=True)
+                except Exception as e:
+                    logger.warning(f"reconnect failed for {folder}: {e}")
+                    break
+            batch_uids = uids[idx:idx+50]
+            try:
                 fetched = _bulk_fetch_uids(imap, batch_uids, chunk=50)
-                parsed_batch = []
-                for uid_str, raw in fetched:
-                    parsed = _parse_imap_message(raw, folder, uid_str, store_attachment_bytes=store_attachment_bytes)
-                    if parsed:
-                        parsed_batch.append(parsed)
-                if on_parsed_batch and parsed_batch:
-                    try:
-                        on_parsed_batch(parsed_batch)
-                    except Exception as cbex:
-                        logger.warning(f"on_parsed_batch error: {cbex}")
-                # Only keep in `out` if the caller didn't supply a streaming sink
-                if on_parsed_batch is None:
-                    out.extend(parsed_batch)
-        finally:
+            except ConnectionError as ce:
+                # IMAP socket died — discard this connection, reconnect, retry the same batch
+                logger.warning(f"IMAP socket died on {folder} chunk @ idx={idx}: {ce}")
+                try: imap.logout()
+                except Exception: pass
+                imap = None
+                reconnects += 1
+                if reconnects > MAX_RECONNECTS:
+                    logger.warning(f"giving up on chunk after {reconnects} reconnects")
+                    break
+                # tiny backoff before retrying
+                import time as _t
+                _t.sleep(1.5)
+                continue
+            except Exception as e:
+                logger.warning(f"unexpected fetch error on {folder} idx={idx}: {e}")
+                idx += 50  # skip this batch and keep going
+                continue
+            parsed_batch = []
+            for uid_str, raw in fetched:
+                parsed = _parse_imap_message(raw, folder, uid_str, store_attachment_bytes=store_attachment_bytes)
+                if parsed:
+                    parsed_batch.append(parsed)
+            if on_parsed_batch and parsed_batch:
+                try:
+                    on_parsed_batch(parsed_batch)
+                except Exception as cbex:
+                    logger.warning(f"on_parsed_batch error: {cbex}")
+            if on_parsed_batch is None:
+                out.extend(parsed_batch)
+            idx += 50
+    finally:
+        if imap is not None:
             try: imap.logout()
             except Exception: pass
-    except Exception as e:
-        logger.warning(f"isolated chunk fetch error: {e}")
     return out
 
 
@@ -977,6 +1011,17 @@ async def _run_sync_job(user_id: str, job_id: str):
                 logger.warning(f"drain pending inserts failed: {ex}")
 
         inbox_last_uid, sent_last_uid = inbox_last, sent_last
+
+        # Final flush of last_uids — capture the tail of inserts that didn't cross
+        # the 500-insert threshold, so a backend restart after this point resumes correctly.
+        try:
+            await db.users.update_one(
+                {"id": user["id"]},
+                {"$set": {"last_uids": dict(highest_uid_per_folder)}},
+            )
+        except Exception as ex:
+            logger.warning(f"final last_uids flush failed: {ex}")
+
         # Note: emails are already streaming-inserted; pass empty lists to skip re-insert.
         result = await _perform_sync_persistence(user, [], [], inbox_last_uid, sent_last_uid, sent_folder, job_id)
         # Merge fetched counts into final result for UI display
