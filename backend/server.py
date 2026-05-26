@@ -559,8 +559,13 @@ def _fetch_uid_chunk_isolated(yandex_email: str, password: str, folder: str, uid
     reconnects = 0
     idx = 0  # next UID index to fetch
     imap = None
+    # Check the cancel flag if the caller's on_parsed_batch carries one (set by _make_*_cb)
+    cancel_check = getattr(on_parsed_batch, "_cancel_flag", None)
     try:
         while idx < len(uids):
+            # Quick top-of-loop bail on cancel
+            if cancel_check and cancel_check.get("requested"):
+                raise CancelledSync()
             # (Re)connect if needed
             if imap is None:
                 try:
@@ -598,6 +603,9 @@ def _fetch_uid_chunk_isolated(yandex_email: str, password: str, folder: str, uid
             if on_parsed_batch and parsed_batch:
                 try:
                     on_parsed_batch(parsed_batch)
+                except CancelledSync:
+                    # User cancelled — abort cleanly, drop the connection
+                    raise
                 except Exception as cbex:
                     logger.warning(f"on_parsed_batch error: {cbex}")
             if on_parsed_batch is None:
@@ -692,11 +700,24 @@ def fetch_folder_emails_parallel(yandex_email: str, password: str, folder: str, 
             ex.submit(_fetch_uid_chunk_isolated, yandex_email, password, folder, c, _per_batch, store_attachment_bytes)
             for c in chunks
         ]
+        cancelled = False
         for fut in as_completed(futures):
+            if cancelled:
+                fut.cancel()
+                continue
             try:
                 fut.result(timeout=300)
+            except CancelledSync:
+                cancelled = True
+                # Cancel everything else still pending
+                for other in futures:
+                    if not other.done():
+                        other.cancel()
+                logger.info(f"parallel fetch on {folder} cancelled by user")
             except Exception as e:
                 logger.warning(f"parallel chunk failed: {e}")
+        if cancelled:
+            raise CancelledSync()
 
     return results, highest
 
@@ -908,18 +929,26 @@ async def _run_sync_job(user_id: str, job_id: str):
         highest_uid_per_folder = {"INBOX": int(last_uids.get("INBOX") or 0),
                                   sent_folder: int(last_uids.get(sent_folder) or 0)}
         last_uid_persist_at = {"count": 0}  # persist every 500 inserts
-        cancel_flag = {"requested": False}  # checked after every progress update
+        # Shared cancel flag — accessed by both the asyncio loop AND IMAP fetch threads.
+        # Python's GIL guarantees atomic reads/writes to a dict slot.
+        cancel_flag = {"requested": False}
         import time as _time
 
-        async def _check_cancel() -> bool:
-            """Check the DB once for a cancel signal; cache the result."""
-            if cancel_flag["requested"]:
-                return True
-            row = await db.sync_jobs.find_one({"id": job_id}, {"_id": 0, "state": 1})
-            if row and row.get("state") == "cancelling":
-                cancel_flag["requested"] = True
-                return True
-            return False
+        async def _cancel_watcher():
+            """Background task: poll the DB once per second for a cancel signal."""
+            while not cancel_flag["requested"]:
+                try:
+                    row = await db.sync_jobs.find_one({"id": job_id}, {"_id": 0, "state": 1})
+                    if not row or row.get("state") in ("cancelling", "cancelled", "error", "done"):
+                        if row and row.get("state") == "cancelling":
+                            cancel_flag["requested"] = True
+                            logger.info(f"sync job {job_id}: cancel signal received")
+                        return
+                except Exception:
+                    pass
+                await asyncio.sleep(1.0)
+
+        watcher_task = asyncio.create_task(_cancel_watcher())
 
         async def _insert_chunk(parsed_chunk, direction):
             nonlocal existing_mids
@@ -957,6 +986,9 @@ async def _run_sync_job(user_id: str, job_id: str):
 
         def _make_progress_cb(direction, base, span):
             def cb(done, total):
+                # Cheap, lock-free, in-thread cancel check
+                if cancel_flag["requested"]:
+                    raise CancelledSync()
                 # Throttle: skip if we updated less than 1.5s ago and we're not at the end
                 now = _time.time()
                 if total and done < total and (now - progress_throttle[direction]) < 1.5:
@@ -973,22 +1005,14 @@ async def _run_sync_job(user_id: str, job_id: str):
                                     message=msg, counts=dict(counters)),
                         loop,
                     )
-                    # Check for cancellation periodically (also fire-and-forget)
-                    fut = asyncio.run_coroutine_threadsafe(_check_cancel(), loop)
-                    try:
-                        if fut.result(timeout=2):
-                            raise CancelledSync()
-                    except CancelledSync:
-                        raise
-                    except Exception:
-                        pass
-                except CancelledSync:
-                    raise
                 except Exception: pass
             return cb
 
         def _make_chunk_cb(direction):
             def cb(parsed_chunk):
+                # Cheap, lock-free, in-thread cancel check — runs BEFORE we schedule the insert
+                if cancel_flag["requested"]:
+                    raise CancelledSync()
                 # Fire-and-forget streaming insert. Memory stays bounded because each
                 # parsed_chunk is ~50 emails (8KB body cap) ≈ 500KB.
                 try:
@@ -999,6 +1023,8 @@ async def _run_sync_job(user_id: str, job_id: str):
                     pending_inserts.append(fut)
                 except Exception as ex:
                     logger.warning(f"chunk schedule failed: {ex}")
+            # Attach the flag so the IMAP worker can short-circuit between batches
+            cb._cancel_flag = cancel_flag
             return cb
 
         await _update_job(job_id, stage="fetching_inbox", progress=15, message="Fetching inbox…")
@@ -1061,8 +1087,14 @@ async def _run_sync_job(user_id: str, job_id: str):
         await _update_job(job_id, state="done", progress=100, stage="done",
                           message=f"Synced · {result['threads']} threads, {result['companies']} companies",
                           counts=result, ended_at=datetime.now(timezone.utc).isoformat())
+        # Stop the cancel watcher
+        watcher_task.cancel()
     except CancelledSync:
         logger.info(f"sync job {job_id} cancelled by user")
+        # Stop the cancel watcher
+        if 'watcher_task' in locals():
+            try: watcher_task.cancel()
+            except Exception: pass
         # Drain any pending inserts so already-fetched emails are persisted
         if 'pending_inserts' in locals() and pending_inserts:
             try:
@@ -1085,6 +1117,10 @@ async def _run_sync_job(user_id: str, job_id: str):
             ended_at=datetime.now(timezone.utc).isoformat(),
         )
     except Exception as e:
+        # Stop the cancel watcher
+        if 'watcher_task' in locals():
+            try: watcher_task.cancel()
+            except Exception: pass
         # If a CancelledSync got wrapped (e.g. by ThreadPoolExecutor), unwrap it
         if isinstance(e.__cause__, CancelledSync) or "CancelledSync" in repr(e):
             logger.info(f"sync job {job_id} cancelled (wrapped)")
