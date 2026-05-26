@@ -844,14 +844,27 @@ async def imap_disconnect(user=Depends(get_current_user)):
 
 @api_router.post("/reset")
 async def reset_data(data: ResetIn, user=Depends(get_current_user)):
-    """Wipe all synced data + campaigns + audiences for the current user."""
+    """Wipe all synced data + campaigns + audiences for the current user.
+    Also force-kills any in-flight sync job so a fresh sync starts from UID 0."""
     uid = user["id"]
+    # Force-kill any active/zombie sync jobs FIRST so the watcher signal stops them
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await db.sync_jobs.update_many(
+        {"user_id": uid, "state": {"$in": ["queued", "running", "cancelling"]}},
+        {"$set": {
+            "state": "cancelled",
+            "error": "Reset by user — sync force-killed",
+            "ended_at": now_iso,
+        }},
+    )
     await db.emails.delete_many({"user_id": uid})
     await db.threads.delete_many({"user_id": uid})
     await db.drafts.delete_many({"user_id": uid})
     await db.companies.delete_many({"user_id": uid})
     await db.campaigns.delete_many({"user_id": uid})
     await db.audiences.delete_many({"user_id": uid})
+    # Also wipe stale/old sync_jobs records so the dashboard doesn't show ghost progress
+    await db.sync_jobs.delete_many({"user_id": uid})
     update = {"style_profile": None, "last_synced_at": None, "last_uids": {}}
     if data.forget_credentials:
         update["yandex_password_enc"] = None
@@ -935,14 +948,22 @@ async def _run_sync_job(user_id: str, job_id: str):
         import time as _time
 
         async def _cancel_watcher():
-            """Background task: poll the DB once per second for a cancel signal."""
+            """Background task: poll the DB once per second for a cancel signal.
+            Sets cancel_flag if state changed to cancelling/cancelled OR the job was deleted (reset)."""
             while not cancel_flag["requested"]:
                 try:
                     row = await db.sync_jobs.find_one({"id": job_id}, {"_id": 0, "state": 1})
-                    if not row or row.get("state") in ("cancelling", "cancelled", "error", "done"):
-                        if row and row.get("state") == "cancelling":
-                            cancel_flag["requested"] = True
-                            logger.info(f"sync job {job_id}: cancel signal received")
+                    if row is None:
+                        # Job was deleted (likely from a Reset) — treat as cancelled
+                        cancel_flag["requested"] = True
+                        logger.info(f"sync job {job_id}: job document missing — treating as cancelled")
+                        return
+                    state = row.get("state")
+                    if state in ("cancelling", "cancelled"):
+                        cancel_flag["requested"] = True
+                        logger.info(f"sync job {job_id}: cancel signal received (state={state})")
+                        return
+                    if state in ("error", "done"):
                         return
                 except Exception:
                     pass
@@ -1101,21 +1122,26 @@ async def _run_sync_job(user_id: str, job_id: str):
                 await asyncio.gather(*[asyncio.wrap_future(f) for f in pending_inserts],
                                      return_exceptions=True)
             except Exception: pass
-        # Final flush of last_uids so resume picks up correctly
+        # Final flush of last_uids (only if user still exists)
         if 'highest_uid_per_folder' in locals():
             try:
-                await db.users.update_one(
-                    {"id": user["id"]},
-                    {"$set": {"last_uids": dict(highest_uid_per_folder)}},
-                )
+                still_there = await db.users.find_one({"id": user["id"]}, {"_id": 0, "id": 1})
+                if still_there:
+                    await db.users.update_one(
+                        {"id": user["id"]},
+                        {"$set": {"last_uids": dict(highest_uid_per_folder)}},
+                    )
             except Exception: pass
-        total_inserted = (counters["inbox_inserted"] + counters["outbox_inserted"]) if 'counters' in locals() else 0
-        await _update_job(
-            job_id, state="cancelled", progress=100, stage="cancelled",
-            message=f"Cancelled · {total_inserted} new emails saved · click Sync to continue",
-            counts=dict(counters) if 'counters' in locals() else {},
-            ended_at=datetime.now(timezone.utc).isoformat(),
-        )
+        # Only update the job if it still exists (Reset may have deleted it)
+        job_still_exists = await db.sync_jobs.find_one({"id": job_id}, {"_id": 0, "id": 1})
+        if job_still_exists:
+            total_inserted = (counters["inbox_inserted"] + counters["outbox_inserted"]) if 'counters' in locals() else 0
+            await _update_job(
+                job_id, state="cancelled", progress=100, stage="cancelled",
+                message=f"Cancelled · {total_inserted} new emails saved · click Sync to continue",
+                counts=dict(counters) if 'counters' in locals() else {},
+                ended_at=datetime.now(timezone.utc).isoformat(),
+            )
     except Exception as e:
         # Stop the cancel watcher
         if 'watcher_task' in locals():
@@ -1395,20 +1421,46 @@ async def mailbox_sync_active(user=Depends(get_current_user)):
 
 @api_router.post("/mailbox/sync/cancel/{job_id}")
 async def mailbox_sync_cancel(job_id: str, user=Depends(get_current_user)):
-    """Request cancellation of a running sync job. The job stops at the next chunk boundary.
-    Already-fetched emails STAY in the DB (no rollback)."""
+    """Force-cancel a running sync job. Marks state as 'cancelled' IMMEDIATELY so the
+    UI exits polling without delay. The background worker will see the state change
+    on its next chunk boundary and bail out (already-fetched emails stay in the DB)."""
     job = await db.sync_jobs.find_one({"id": job_id, "user_id": user["id"]}, {"_id": 0})
     if not job:
         raise HTTPException(status_code=404, detail="Sync job not found")
-    if job.get("state") not in ("queued", "running"):
-        return job  # already done/error — nothing to cancel
-    await _update_job(
-        job_id,
-        state="cancelling",
-        message="Cancelling — finishing current batch…",
+    if job.get("state") in ("done", "error", "cancelled"):
+        return job  # already terminal
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await db.sync_jobs.update_one(
+        {"id": job_id},
+        {"$set": {
+            "state": "cancelled",
+            "stage": "cancelled",
+            "message": "Cancelled by user · already-fetched emails saved",
+            "ended_at": now_iso,
+            "updated_at": now_iso,
+        }},
     )
     updated = await db.sync_jobs.find_one({"id": job_id}, {"_id": 0})
     return updated
+
+
+@api_router.post("/mailbox/sync/force-kill-all")
+async def mailbox_sync_force_kill_all(user=Depends(get_current_user)):
+    """Nuke ALL active sync jobs for this user. Use when a job is stuck and
+    plain Cancel isn't working. Already-fetched emails stay in the DB."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    r = await db.sync_jobs.update_many(
+        {"user_id": user["id"], "state": {"$in": ["queued", "running", "cancelling"]}},
+        {"$set": {
+            "state": "cancelled",
+            "stage": "cancelled",
+            "message": "Force-killed by user",
+            "error": "Force-killed",
+            "ended_at": now_iso,
+            "updated_at": now_iso,
+        }},
+    )
+    return {"killed": r.modified_count}
 
 
 # ---------- Threads ----------

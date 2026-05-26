@@ -121,10 +121,18 @@ export default function Dashboard() {
   const cancelSync = async () => {
     if (!syncJob?.id) return;
     try {
-      await api.post(`/mailbox/sync/cancel/${syncJob.id}`);
-      toast.message("Cancelling — already-fetched emails are kept", { duration: 5000 });
+      const { data } = await api.post(`/mailbox/sync/cancel/${syncJob.id}`);
+      // Backend now sets state=cancelled immediately, so the polling loop will exit on next tick
+      setSyncJob(data);
+      toast.success("Sync cancelled · already-fetched emails kept", { duration: 5000 });
     } catch (e) {
-      toast.error(e.response?.data?.detail || "Could not cancel");
+      // Fallback to force-kill
+      try {
+        await api.post("/mailbox/sync/force-kill-all");
+        toast.success("Sync force-stopped");
+      } catch {
+        toast.error(e.response?.data?.detail || "Could not cancel");
+      }
     }
   };
 
