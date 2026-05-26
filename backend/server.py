@@ -839,6 +839,11 @@ async def reset_data(data: ResetIn, user=Depends(get_current_user)):
 
 
 # ---------- Mailbox Sync ----------
+class CancelledSync(Exception):
+    """Raised inside the IMAP fetch thread when the user requested cancellation."""
+    pass
+
+
 async def _update_job(job_id: str, **fields):
     fields["updated_at"] = datetime.now(timezone.utc).isoformat()
     await db.sync_jobs.update_one({"id": job_id}, {"$set": fields})
@@ -873,12 +878,15 @@ async def _run_sync_job(user_id: str, job_id: str):
         last_uids = user.get("last_uids") or {}
 
         # Determine attachment storage mode based on existing mailbox size.
-        # For mailboxes > 30k emails, skip storing raw attachment bytes (extract
-        # text inline at parse time and discard bytes) to keep MongoDB usage bounded.
+        # Attachments (PDFs, images, etc.) can balloon MongoDB storage 10–100×.
+        # We default to NOT storing raw attachment bytes — text is still extracted
+        # inline so AI/drafts retain full capability. Bytes are only kept for very
+        # small mailboxes where the bloat risk is negligible.
+        ATTACHMENT_BYTES_KEEP_THRESHOLD = int(os.environ.get("LARGE_MAILBOX_THRESHOLD", "500"))
         existing_email_count = await db.emails.count_documents({"user_id": user["id"]})
-        store_attachment_bytes = existing_email_count <= 30000
+        store_attachment_bytes = existing_email_count <= ATTACHMENT_BYTES_KEEP_THRESHOLD
         if not store_attachment_bytes:
-            logger.info(f"large-mailbox mode: {existing_email_count} existing emails → not storing attachment bytes")
+            logger.info(f"large-mailbox mode: {existing_email_count} existing emails → text-only attachments (no raw bytes)")
 
         # Pre-load existing message_ids for dedup during streaming inserts.
         # Skip on a true first sync (nothing to dedup against).
@@ -900,7 +908,18 @@ async def _run_sync_job(user_id: str, job_id: str):
         highest_uid_per_folder = {"INBOX": int(last_uids.get("INBOX") or 0),
                                   sent_folder: int(last_uids.get(sent_folder) or 0)}
         last_uid_persist_at = {"count": 0}  # persist every 500 inserts
+        cancel_flag = {"requested": False}  # checked after every progress update
         import time as _time
+
+        async def _check_cancel() -> bool:
+            """Check the DB once for a cancel signal; cache the result."""
+            if cancel_flag["requested"]:
+                return True
+            row = await db.sync_jobs.find_one({"id": job_id}, {"_id": 0, "state": 1})
+            if row and row.get("state") == "cancelling":
+                cancel_flag["requested"] = True
+                return True
+            return False
 
         async def _insert_chunk(parsed_chunk, direction):
             nonlocal existing_mids
@@ -954,6 +973,17 @@ async def _run_sync_job(user_id: str, job_id: str):
                                     message=msg, counts=dict(counters)),
                         loop,
                     )
+                    # Check for cancellation periodically (also fire-and-forget)
+                    fut = asyncio.run_coroutine_threadsafe(_check_cancel(), loop)
+                    try:
+                        if fut.result(timeout=2):
+                            raise CancelledSync()
+                    except CancelledSync:
+                        raise
+                    except Exception:
+                        pass
+                except CancelledSync:
+                    raise
                 except Exception: pass
             return cb
 
@@ -1031,7 +1061,39 @@ async def _run_sync_job(user_id: str, job_id: str):
         await _update_job(job_id, state="done", progress=100, stage="done",
                           message=f"Synced · {result['threads']} threads, {result['companies']} companies",
                           counts=result, ended_at=datetime.now(timezone.utc).isoformat())
+    except CancelledSync:
+        logger.info(f"sync job {job_id} cancelled by user")
+        # Drain any pending inserts so already-fetched emails are persisted
+        if 'pending_inserts' in locals() and pending_inserts:
+            try:
+                await asyncio.gather(*[asyncio.wrap_future(f) for f in pending_inserts],
+                                     return_exceptions=True)
+            except Exception: pass
+        # Final flush of last_uids so resume picks up correctly
+        if 'highest_uid_per_folder' in locals():
+            try:
+                await db.users.update_one(
+                    {"id": user["id"]},
+                    {"$set": {"last_uids": dict(highest_uid_per_folder)}},
+                )
+            except Exception: pass
+        total_inserted = (counters["inbox_inserted"] + counters["outbox_inserted"]) if 'counters' in locals() else 0
+        await _update_job(
+            job_id, state="cancelled", progress=100, stage="cancelled",
+            message=f"Cancelled · {total_inserted} new emails saved · click Sync to continue",
+            counts=dict(counters) if 'counters' in locals() else {},
+            ended_at=datetime.now(timezone.utc).isoformat(),
+        )
     except Exception as e:
+        # If a CancelledSync got wrapped (e.g. by ThreadPoolExecutor), unwrap it
+        if isinstance(e.__cause__, CancelledSync) or "CancelledSync" in repr(e):
+            logger.info(f"sync job {job_id} cancelled (wrapped)")
+            await _update_job(
+                job_id, state="cancelled", progress=100, stage="cancelled",
+                message="Cancelled by user · already-fetched emails saved",
+                ended_at=datetime.now(timezone.utc).isoformat(),
+            )
+            return
         logger.exception(f"sync job {job_id} failed")
         await _update_job(job_id, state="error", error=str(e)[:500],
                           ended_at=datetime.now(timezone.utc).isoformat())
@@ -1288,11 +1350,29 @@ async def mailbox_sync_status(job_id: str, user=Depends(get_current_user)):
 async def mailbox_sync_active(user=Depends(get_current_user)):
     """Returns the latest active sync job (if any) so the UI can resume after refresh."""
     job = await db.sync_jobs.find_one(
-        {"user_id": user["id"], "state": {"$in": ["queued", "running"]}},
+        {"user_id": user["id"], "state": {"$in": ["queued", "running", "cancelling"]}},
         {"_id": 0},
         sort=[("started_at", -1)],
     )
     return job or {}
+
+
+@api_router.post("/mailbox/sync/cancel/{job_id}")
+async def mailbox_sync_cancel(job_id: str, user=Depends(get_current_user)):
+    """Request cancellation of a running sync job. The job stops at the next chunk boundary.
+    Already-fetched emails STAY in the DB (no rollback)."""
+    job = await db.sync_jobs.find_one({"id": job_id, "user_id": user["id"]}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Sync job not found")
+    if job.get("state") not in ("queued", "running"):
+        return job  # already done/error — nothing to cancel
+    await _update_job(
+        job_id,
+        state="cancelling",
+        message="Cancelling — finishing current batch…",
+    )
+    updated = await db.sync_jobs.find_one({"id": job_id}, {"_id": 0})
+    return updated
 
 
 # ---------- Threads ----------

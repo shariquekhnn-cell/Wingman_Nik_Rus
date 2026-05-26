@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { toast } from "sonner";
-import { RefreshCw, Sparkles, ArrowRight } from "lucide-react";
+import { RefreshCw, Sparkles, ArrowRight, X } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { fmtLocal } from "../lib/dt";
 
@@ -46,6 +46,11 @@ export default function Dashboard() {
         if (data.state === "done") {
           const c = data.counts || {};
           toast.success(`Synced ${(c.inbox || 0) + (c.outbox || 0)} emails → ${c.threads || 0} threads, ${c.companies || 0} companies`);
+          await load();
+          break;
+        }
+        if (data.state === "cancelled") {
+          toast.message("Sync cancelled — already-fetched emails saved", { duration: 6000 });
           await load();
           break;
         }
@@ -113,6 +118,16 @@ export default function Dashboard() {
     }
   };
 
+  const cancelSync = async () => {
+    if (!syncJob?.id) return;
+    try {
+      await api.post(`/mailbox/sync/cancel/${syncJob.id}`);
+      toast.message("Cancelling — already-fetched emails are kept", { duration: 5000 });
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Could not cancel");
+    }
+  };
+
   const analyzeStyle = async () => {
     if (!stats?.outbox) {
       toast.error("Sync your mailbox first — no sent emails to learn from yet.");
@@ -138,9 +153,20 @@ export default function Dashboard() {
           <button data-testid="analyze-style-button" onClick={analyzeStyle} disabled={analyzing} className="btn-secondary inline-flex items-center gap-2">
             <Sparkles size={14} /> {analyzing ? "Analyzing…" : "Analyze style"}
           </button>
-          <button data-testid="sync-mailbox-button" onClick={sync} disabled={syncing} className="btn-primary inline-flex items-center gap-2">
-            <RefreshCw size={14} className={syncing ? "animate-spin" : ""} /> {syncing ? "Syncing…" : "Sync mailbox"}
-          </button>
+          {syncing && syncJob?.state !== "cancelling" ? (
+            <>
+              <button data-testid="cancel-sync-button" onClick={cancelSync} className="btn-secondary inline-flex items-center gap-2 wm-nudge">
+                <X size={14} /> Cancel sync
+              </button>
+              <button data-testid="sync-mailbox-button" disabled className="btn-primary inline-flex items-center gap-2">
+                <RefreshCw size={14} className="animate-spin" /> Syncing…
+              </button>
+            </>
+          ) : (
+            <button data-testid="sync-mailbox-button" onClick={sync} disabled={syncing} className="btn-primary inline-flex items-center gap-2">
+              <RefreshCw size={14} className={syncing ? "animate-spin" : ""} /> {syncing ? (syncJob?.state === "cancelling" ? "Cancelling…" : "Syncing…") : "Sync mailbox"}
+            </button>
+          )}
         </div>
       </div>
 
